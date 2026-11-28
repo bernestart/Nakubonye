@@ -1,4 +1,4 @@
-import { uploadMedia } from '../lib/api';
+import { API_BASE_URL, uploadMedia } from '../lib/api';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Timer, Search, Send, Sparkles, Paperclip, Camera, X , Mic, Square , Pin , MoreVertical , Eraser , Bell, BellOff , Flag, Trash2} from 'lucide-react'
@@ -176,24 +176,47 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
 
   // @mention autocomplete
   useEffect(() => {
-    const t = text || ""
-    const m = t.match(/@([a-z0-9_]{0,20})$/i)
-    if (!m) { setMentionQuery(null); setMentionResults([]); return }
-    const q = m[1].toLowerCase()
+    const currentText = text || ""
+    const match = currentText.match(/@([a-z0-9_]{0,20})$/i)
+
+    if (!match || !communityId) {
+      setMentionQuery(null)
+      setMentionResults([])
+      return
+    }
+
+    const q = match[1].toLowerCase()
     setMentionQuery(q)
+
+    let cancelled = false
+
     const timer = setTimeout(async () => {
       try {
-        let query = supabase.from("profiles").select("id, display_name, username, is_verified").limit(8)
-        if (q.length >= 1) query = query.or(`username.ilike.${q}%,display_name.ilike.${q}%`)
-        if (myId) query = query.neq("id", myId)
-        query = query.limit(16)
-        const { data } = await query
-        const blocked = await loadBlockedIds(myId)
-        setMentionResults((data || []).filter((u) => !blocked.has(u.id)).slice(0, 8))
-      } catch (e) { console.warn("mention lookup failed", e) }
+        const response = await fetch(
+          `${API_BASE_URL}/api/communities/${encodeURIComponent(communityId)}/mention-search?q=${encodeURIComponent(q)}`
+        )
+        const body = await response.json()
+
+        if (!response.ok || body.success === false) {
+          throw new Error(body.error || "MENTION_SEARCH_FAILED")
+        }
+
+        if (!cancelled) {
+          setMentionResults(
+            Array.isArray(body.data) ? body.data.slice(0, 8) : []
+          )
+        }
+      } catch (error) {
+        console.warn("mention lookup failed", error)
+        if (!cancelled) setMentionResults([])
+      }
     }, 200)
-    return () => clearTimeout(timer)
-  }, [text, myId])
+
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [text, communityId])
 
   // Read last-seen id for this community from localStorage
   useEffect(() => {
@@ -838,17 +861,35 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
                     tap("light")
                     const savedBefore = disappearingTimer
                     setTimerSheetOpen(false)
-                    const { data: saveData, error: saveErr } = await supabase.from("communities")
-      .update({ disappearing_timer_seconds: o.value })
-      .eq("id", communityId)
-      .select('id, disappearing_timer_seconds')
-    if (saveErr || !saveData || saveData.length === 0) {
-      console.error('[timer-save] FAILED', { saveErr, saveData, communityId, value: o.value })
-      if (typeof setError === 'function') setError('Timer save failed: ' + (saveErr?.message || 'no rows updated - communityId=' + communityId))
-      setDisappearingTimer(savedBefore)
-    } else {
-      setDisappearingTimer(saveData[0].disappearing_timer_seconds)
-    }
+                    try {
+                      const response = await fetch(
+                        `${API_BASE_URL}/api/communities/${encodeURIComponent(communityId)}/timer`,
+                        {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ seconds: o.value }),
+                        }
+                      )
+                      const body = await response.json()
+
+                      if (!response.ok || body.success === false) {
+                        throw new Error(body.error || "TIMER_SAVE_FAILED")
+                      }
+
+                      setDisappearingTimer(
+                        body.data?.disappearing_timer_seconds ?? null
+                      )
+                    } catch (error) {
+                      console.error("[timer-save] FAILED", {
+                        error,
+                        communityId,
+                        value: o.value,
+                      })
+                      if (typeof setError === "function") {
+                        setError("Timer save failed: " + error.message)
+                      }
+                      setDisappearingTimer(savedBefore)
+                    }
                   }}
                   className="w-full flex items-center gap-4 px-4 py-3.5 border-b border-white/6 text-left active:bg-white/[0.03] last:border-b-0"
                 >

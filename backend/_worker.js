@@ -4684,6 +4684,206 @@ export default {
         }
       }
 
+
+      // 73. Community mention search and disappearing timer
+      {
+        const jsonHeaders = { ...cors, "Content-Type": "application/json" };
+
+        const mentionMatch = path.match(
+          /^\/api\/communities\/(\d{1,18})\/mention-search$/
+        );
+
+        if (mentionMatch && request.method === "GET") {
+          const me = await getSessionUser(request, env, url);
+
+          if (!me) {
+            return new Response(
+              JSON.stringify({ success: false, error: "UNAUTHENTICATED" }),
+              { status: 401, headers: jsonHeaders }
+            );
+          }
+
+          try {
+            const communityId = mentionMatch[1];
+            const q = String(url.searchParams.get("q") || "")
+              .trim()
+              .toLowerCase()
+              .slice(0, 20);
+
+            const membership = await queryDatabase(
+              `SELECT 1
+               FROM community_memberships
+               WHERE community_id = $1::bigint
+                 AND user_id = $2::uuid
+               LIMIT 1`,
+              [communityId, me.id]
+            );
+
+            if (!membership.rows.length) {
+              return new Response(
+                JSON.stringify({ success: false, error: "NOT_A_MEMBER" }),
+                { status: 403, headers: jsonHeaders }
+              );
+            }
+
+            const prefix = q + "%";
+
+            const result = await queryDatabase(
+              `SELECT
+                 p.id,
+                 p.display_name,
+                 p.username,
+                 p.is_verified,
+                 (
+                   SELECT pp.storage_path
+                   FROM profile_photos pp
+                   WHERE pp.user_id = p.id
+                   ORDER BY pp.is_primary DESC, pp.display_order ASC
+                   LIMIT 1
+                 ) AS primary_photo_path
+               FROM community_memberships cm
+               JOIN profiles p ON p.id = cm.user_id
+               WHERE cm.community_id = $1::bigint
+                 AND p.id <> $2::uuid
+                 AND COALESCE(p.is_active, TRUE) = TRUE
+                 AND (
+                   $3 = ''
+                   OR LOWER(COALESCE(p.username, '')) LIKE $4
+                   OR LOWER(COALESCE(p.display_name, '')) LIKE $4
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM blocks b
+                   WHERE
+                     (b.blocker_id = $2::uuid AND b.blocked_id = p.id)
+                     OR
+                     (b.blocker_id = p.id AND b.blocked_id = $2::uuid)
+                 )
+               ORDER BY
+                 CASE
+                   WHEN LOWER(COALESCE(p.username, '')) = $3 THEN 0
+                   WHEN LOWER(COALESCE(p.username, '')) LIKE $4 THEN 1
+                   ELSE 2
+                 END,
+                 p.display_name NULLS LAST,
+                 p.id
+               LIMIT 8`,
+              [communityId, me.id, q, prefix]
+            );
+
+            return new Response(
+              JSON.stringify({
+                success: true,
+                data: result.rows || [],
+              }),
+              { headers: jsonHeaders }
+            );
+          } catch (err) {
+            console.error("[community/mention-search]", err.message);
+
+            return new Response(
+              JSON.stringify({
+                success: false,
+                error: "MENTION_SEARCH_FAILED",
+              }),
+              { status: 500, headers: jsonHeaders }
+            );
+          }
+        }
+
+        const timerMatch = path.match(
+          /^\/api\/communities\/(\d{1,18})\/timer$/
+        );
+
+        if (timerMatch && request.method === "POST") {
+          const me = await getSessionUser(request, env, url);
+
+          if (!me) {
+            return new Response(
+              JSON.stringify({ success: false, error: "UNAUTHENTICATED" }),
+              { status: 401, headers: jsonHeaders }
+            );
+          }
+
+          try {
+            const communityId = timerMatch[1];
+            const body = await request.json().catch(() => ({}));
+            const rawSeconds = body.seconds;
+
+            let seconds = null;
+
+            if (rawSeconds !== null && rawSeconds !== undefined && rawSeconds !== 0) {
+              seconds = Number(rawSeconds);
+
+              if (
+                !Number.isSafeInteger(seconds) ||
+                seconds < 60 ||
+                seconds > 31536000
+              ) {
+                return new Response(
+                  JSON.stringify({
+                    success: false,
+                    error: "INVALID_TIMER",
+                  }),
+                  { status: 400, headers: jsonHeaders }
+                );
+              }
+            }
+
+            const roleResult = await queryDatabase(
+              `SELECT role
+               FROM community_memberships
+               WHERE community_id = $1::bigint
+                 AND user_id = $2::uuid
+               LIMIT 1`,
+              [communityId, me.id]
+            );
+
+            const role = roleResult.rows[0]?.role;
+
+            if (!["owner", "admin"].includes(role)) {
+              return new Response(
+                JSON.stringify({ success: false, error: "FORBIDDEN" }),
+                { status: 403, headers: jsonHeaders }
+              );
+            }
+
+            const result = await queryDatabase(
+              `UPDATE communities
+               SET disappearing_timer_seconds = $1
+               WHERE id = $2::bigint
+               RETURNING id, disappearing_timer_seconds`,
+              [seconds, communityId]
+            );
+
+            if (!result.rows.length) {
+              return new Response(
+                JSON.stringify({ success: false, error: "NOT_FOUND" }),
+                { status: 404, headers: jsonHeaders }
+              );
+            }
+
+            return new Response(
+              JSON.stringify({
+                success: true,
+                data: result.rows[0],
+              }),
+              { headers: jsonHeaders }
+            );
+          } catch (err) {
+            console.error("[community/timer]", err.message);
+
+            return new Response(
+              JSON.stringify({
+                success: false,
+                error: "TIMER_UPDATE_FAILED",
+              }),
+              { status: 500, headers: jsonHeaders }
+            );
+          }
+        }
+      }
+
       return new Response(JSON.stringify({ success: true, message: "Nakubonye API Gateway is Live" }), { headers: { ...cors, "Content-Type": "application/json" } });
     } catch (err) {
       return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: { ...cors, "Content-Type": "application/json" } });
