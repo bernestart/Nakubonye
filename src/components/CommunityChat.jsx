@@ -110,19 +110,34 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
     if (!myId || !communityId) return
     setLoading(true); setError('')
 
-    const [clearRes, muteRes, communityRes] = await Promise.all([
-      fetch(`${API_BASE_URL}/api/community/state?communityId=${communityId}&myId=${myId}`).then(r => r.json()).then(d => ({ data: { cleared_at: d.data?.clearedAt } })),
-      fetch(`${API_BASE_URL}/api/community/state?communityId=${communityId}&myId=${myId}`).then(r => r.json()).then(d => ({ data: d.data?.isMuted ? { community_id: communityId } : null })),
-      fetch(`${API_BASE_URL}/api/community/state?communityId=${communityId}&myId=${myId}`).then(r => r.json()).then(d => ({ data: { disappearing_timer_seconds: d.data?.timerSeconds } })),
-    ])
-    setClearedAt(clearRes.data?.cleared_at || null)
-    setIsMuted(!!muteRes.data)
-    setDisappearingTimer(communityRes.data?.disappearing_timer_seconds || null)
+    try {
+      const stateResponse = await fetch(
+        `${API_BASE_URL}/api/community/state?communityId=${encodeURIComponent(communityId)}`
+      )
+      const stateBody = await stateResponse.json()
+
+      if (!stateResponse.ok || stateBody.success === false) {
+        throw new Error(stateBody.error || "COMMUNITY_STATE_FAILED")
+      }
+
+      setClearedAt(stateBody.data?.clearedAt || null)
+      setIsMuted(stateBody.data?.isMuted === true)
+      setDisappearingTimer(stateBody.data?.timerSeconds ?? null)
+    } catch (error) {
+      console.error("[community/state]", error)
+      setLoading(false)
+      setError(
+        error.message === "NOT_A_MEMBER"
+          ? "You are no longer a member of this community."
+          : "Could not load community chat."
+      )
+      return
+    }
 
     // META-SCALE: Fetch from Cloudflare API
     let rows = [];
     try {
-      const res = await fetch(`https://nakubonye.bernestart.workers.dev/api/community/messages?communityId=${communityId}`);
+      const res = await fetch(`${API_BASE_URL}/api/community/messages?communityId=${encodeURIComponent(communityId)}`);
       const json = await res.json();
       if (json.success) rows = json.data;
     } catch (err) {
@@ -364,7 +379,7 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
     };
     
     try {
-      const res = await fetch("https://nakubonye.bernestart.workers.dev/api/community/messages", {
+      const res = await fetch(`${API_BASE_URL}/api/community/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
@@ -427,7 +442,7 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
         try { fileId = await uploadMedia(result.blob); } catch (uploadErr) { setSending(false); setError(uploadErr.message); return; }
         const voicePayload = { communityId, senderId: myId, content: "", mediaUrl: fileId, mediaType: result.mimeType, mediaName: "Voice · " + result.seconds + "s", voiceDuration: result.seconds };
         try {
-          const res = await fetch("https://nakubonye.bernestart.workers.dev/api/community/messages", {
+          const res = await fetch(`${API_BASE_URL}/api/community/messages`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(voicePayload)
@@ -463,7 +478,7 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
     if (disappearingTimer) payload.expires_at = new Date(Date.now() + disappearingTimer * 1000).toISOString()
         // META-SCALE: Save Poll to Neon via Cloudflare
         try {
-          const res = await fetch("https://nakubonye.bernestart.workers.dev/api/community/messages", {
+          const res = await fetch(`${API_BASE_URL}/api/community/messages`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ communityId: payload.community_id, senderId: payload.sender_id, content: payload.content, metadata: payload.metadata })
@@ -514,7 +529,7 @@ export default function CommunityChat({ communityId, isMember, communityName }) 
     setMessages((cur) => [...cur, optimisticMsg]);
 
     try {
-      const res = await fetchWithRetry("https://nakubonye.bernestart.workers.dev/api/community/messages", {
+      const res = await fetchWithRetry(`${API_BASE_URL}/api/community/messages`, {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",

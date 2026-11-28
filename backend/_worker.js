@@ -3013,21 +3013,102 @@ export default {
 
       
       // 24. PHASE T2: Community State & Read
+      // SECURITY 03b8a: identity comes only from the authenticated session.
       if (path === "/api/community/state" && request.method === "GET") {
+        const jsonHeaders = { ...cors, "Content-Type": "application/json" };
+        const me = await getSessionUser(request, env, url);
+
+        if (!me) {
+          return new Response(
+            JSON.stringify({ success: false, error: "UNAUTHENTICATED" }),
+            { status: 401, headers: jsonHeaders }
+          );
+        }
+
         try {
-          const communityId = url.searchParams.get("communityId");
-          const myId = url.searchParams.get("myId");
-          const [clear, mute, comm] = await Promise.all([
-            queryDatabase(`SELECT cleared_at FROM community_clears WHERE community_id = $1 AND user_id = $2`, [communityId, myId]),
-            queryDatabase(`SELECT community_id FROM community_mutes WHERE community_id = $1 AND user_id = $2`, [communityId, myId]),
-            queryDatabase(`SELECT disappearing_timer_seconds FROM communities WHERE id = $1`, [communityId])
+          const communityId = String(
+            url.searchParams.get("communityId") || ""
+          );
+
+          if (!/^\d{1,18}$/.test(communityId)) {
+            return new Response(
+              JSON.stringify({ success: false, error: "INVALID_COMMUNITY_ID" }),
+              { status: 400, headers: jsonHeaders }
+            );
+          }
+
+          const membership = await queryDatabase(
+            `SELECT 1
+             FROM community_memberships
+             WHERE community_id = $1::bigint
+               AND user_id = $2::uuid
+             LIMIT 1`,
+            [communityId, me.id]
+          );
+
+          if (!membership.rows.length) {
+            return new Response(
+              JSON.stringify({ success: false, error: "NOT_A_MEMBER" }),
+              { status: 403, headers: jsonHeaders }
+            );
+          }
+
+          const [clear, mute, community] = await Promise.all([
+            queryDatabase(
+              `SELECT cleared_at
+               FROM community_clears
+               WHERE community_id = $1::bigint
+                 AND user_id = $2::uuid
+               LIMIT 1`,
+              [communityId, me.id]
+            ),
+            queryDatabase(
+              `SELECT 1
+               FROM community_mutes
+               WHERE community_id = $1::bigint
+                 AND user_id = $2::uuid
+               LIMIT 1`,
+              [communityId, me.id]
+            ),
+            queryDatabase(
+              `SELECT disappearing_timer_seconds
+               FROM communities
+               WHERE id = $1::bigint
+               LIMIT 1`,
+              [communityId]
+            ),
           ]);
-          return new Response(JSON.stringify({ success: true, data: {
-            clearedAt: clear.rows[0]?.cleared_at || null,
-            isMuted: mute.rows.length > 0,
-            timerSeconds: comm.rows[0]?.disappearing_timer_seconds || 0
-          }}), { headers: { ...cors, "Content-Type": "application/json" } });
-        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+
+          if (!community.rows.length) {
+            return new Response(
+              JSON.stringify({ success: false, error: "NOT_FOUND" }),
+              { status: 404, headers: jsonHeaders }
+            );
+          }
+
+          return new Response(
+            JSON.stringify({
+              success: true,
+              data: {
+                clearedAt: clear.rows[0]?.cleared_at || null,
+                isMuted: mute.rows.length > 0,
+                timerSeconds:
+                  community.rows[0]?.disappearing_timer_seconds ?? null,
+              },
+            }),
+            { headers: jsonHeaders }
+          );
+        } catch (err) {
+          console.error("[community/state]", err.message);
+
+          return new Response(
+            JSON.stringify({
+              success: false,
+              error: "COMMUNITY_STATE_FAILED",
+            }),
+            { status: 500, headers: jsonHeaders }
+          );
+        }
       }
 
       // 25. PHASE T2: Community Actions
