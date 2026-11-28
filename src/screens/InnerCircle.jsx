@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { ArrowLeft, Plus, Search, X } from "lucide-react"
-import { supabase } from "../lib/supabase"
+import { API_BASE_URL } from "../lib/api"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
@@ -22,64 +22,142 @@ export default function InnerCircle() {
 
   async function load() {
     if (!myId) return
-    setLoading(true)
-    const { data: rows } = await supabase
-      .from("inner_circle")
-      .select("member_id, created_at")
-      .eq("user_id", myId)
-      .order("created_at", { ascending: false })
 
-    const ids = (rows || []).map((r) => r.member_id)
-    let profMap = new Map(), photoMap = new Map()
-    if (ids.length > 0) {
-      const [profs, phs] = await Promise.all([
-        supabase.from("profiles").select("id, display_name, username, is_verified").in("id", ids),
-        supabase.from("profile_photos").select("user_id, storage_path, is_primary, display_order").in("user_id", ids).order("is_primary", { ascending: false }).order("display_order", { ascending: true }),
-      ])
-      ;(profs.data || []).forEach((p) => profMap.set(p.id, p))
-      ;(phs.data || []).forEach((x) => { if (!photoMap.has(x.user_id)) photoMap.set(x.user_id, x.storage_path) })
+    setLoading(true)
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/inner-circle`)
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "INNER_CIRCLE_LOAD_FAILED")
+      }
+
+      const rows = Array.isArray(body.data) ? body.data : []
+
+      setMembers(rows.map((row) => ({
+        id: row.id,
+        _profile: {
+          id: row.id,
+          display_name: row.display_name,
+          username: row.username,
+          is_verified: row.is_verified,
+        },
+        _photo: row.primary_photo_path
+          ? publicPhotoUrl(row.primary_photo_path)
+          : null,
+      })))
+    } catch (error) {
+      console.error("[inner-circle/load]", error)
+      setMembers([])
+    } finally {
+      setLoading(false)
     }
-    setMembers(ids.map((id) => ({
-      id,
-      _profile: profMap.get(id),
-      _photo: photoMap.get(id) ? publicPhotoUrl(photoMap.get(id)) : null,
-    })))
-    setLoading(false)
   }
 
   useEffect(() => { load() }, [myId])
 
   useEffect(() => {
     if (!searchOpen) return
+
     const q = query.trim()
-    if (q.length < 2) { setResults([]); return }
-    setSearching(true)
-    const t = setTimeout(async () => {
-      const { data } = await supabase
-        .from("profiles")
-        .select("id, display_name, username, is_verified")
-        .or(`display_name.ilike.%${q}%,username.ilike.%${q}%`)
-        .neq("id", myId)
-        .limit(20)
-      const existing = new Set(members.map((m) => m.id))
-      setResults((data || []).filter((u) => !existing.has(u.id)))
+
+    if (q.length < 2) {
+      setResults([])
       setSearching(false)
+      return
+    }
+
+    let cancelled = false
+    setSearching(true)
+
+    const t = setTimeout(async () => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/search?q=${encodeURIComponent(q)}&limit=20`
+        )
+        const body = await response.json()
+
+        if (!response.ok || body.success === false) {
+          throw new Error(body.error || "SEARCH_FAILED")
+        }
+
+        if (cancelled) return
+
+        const existing = new Set(members.map((member) => member.id))
+        const people = Array.isArray(body.data?.people) ? body.data.people : []
+
+        setResults(people.filter((user) => !existing.has(user.id)))
+      } catch (error) {
+        console.error("[circle search]", error)
+        if (!cancelled) setResults([])
+      } finally {
+        if (!cancelled) setSearching(false)
+      }
     }, 250)
-    return () => clearTimeout(t)
-  }, [query, searchOpen, members, myId])
+
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+    }
+  }, [query, searchOpen, members])
 
   async function add(user) {
     tap("light")
     if (!myId) return
-    setMembers((cur) => [{ id: user.id, _profile: user, _photo: null }, ...cur])
-    setQuery(""); setSearchOpen(false); setResults([])
-    await supabase.from("inner_circle").insert({ user_id: myId, member_id: user.id })
+
+    const optimistic = {
+      id: user.id,
+      _profile: user,
+      _photo: user.primary_photo_path
+        ? publicPhotoUrl(user.primary_photo_path)
+        : null,
+    }
+
+    setMembers((current) => [optimistic, ...current])
+    setQuery("")
+    setSearchOpen(false)
+    setResults([])
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/inner-circle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ member_id: user.id }),
+      })
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "INNER_CIRCLE_ADD_FAILED")
+      }
+    } catch (error) {
+      console.error("[inner-circle/add]", error)
+      setMembers((current) => current.filter((member) => member.id !== user.id))
+      alert("Could not add this person to Favorites.")
+    }
   }
 
   async function remove(id) {
     tap("light")
-    setMembers((cur) => cur.filter((m) => m.id !== id))
-    await supabase.from("inner_circle").delete().eq("user_id", myId).eq("member_id", id)
+
+    const previous = members
+    setMembers((current) => current.filter((member) => member.id !== id))
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/inner-circle/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      )
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "INNER_CIRCLE_REMOVE_FAILED")
+      }
+    } catch (error) {
+      console.error("[inner-circle/remove]", error)
+      setMembers(previous)
+      alert("Could not remove this person from Favorites.")
+    }
   }
 
   return (

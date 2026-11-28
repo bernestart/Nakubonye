@@ -111,7 +111,7 @@ export default {
   async fetch(request, env) {
     const cors = {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization"
     };
 
@@ -4349,6 +4349,338 @@ export default {
             if (denied) await queryDatabase(`INSERT INTO group_messages (group_id, sender_id, content, is_system) VALUES ($1::bigint, $2::uuid, $3, TRUE)`, [groupId, me.id, denied]);
             return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
           } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+        }
+      }
+
+
+      // 72. Circles and Favorites
+      {
+        const jsonHeaders = { ...cors, "Content-Type": "application/json" };
+        const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        if (path === "/api/inner-circle" && request.method === "GET") {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+          try {
+            const result = await queryDatabase(
+              `SELECT
+                 p.id,
+                 p.display_name,
+                 p.username,
+                 p.is_verified,
+                 (
+                   SELECT pp.storage_path
+                   FROM profile_photos pp
+                   WHERE pp.user_id = p.id
+                   ORDER BY pp.is_primary DESC, pp.display_order ASC
+                   LIMIT 1
+                 ) AS primary_photo_path,
+                 ic.created_at
+               FROM inner_circle ic
+               JOIN profiles p ON p.id = ic.member_id
+               WHERE ic.user_id = $1::uuid
+               ORDER BY ic.created_at DESC`,
+              [me.id]
+            );
+
+            return new Response(JSON.stringify({ success: true, data: result.rows || [] }), { headers: jsonHeaders });
+          } catch (err) {
+            console.error("[inner-circle/get]", err.message);
+            return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+          }
+        }
+
+        if (path === "/api/inner-circle" && request.method === "POST") {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+          try {
+            const body = await request.json().catch(() => ({}));
+            const memberId = String(body.member_id || "");
+
+            if (!uuidRe.test(memberId) || memberId === String(me.id)) {
+              return new Response(JSON.stringify({ success: false, error: "BAD_MEMBER" }), { status: 400, headers: jsonHeaders });
+            }
+
+            await queryDatabase(
+              `INSERT INTO inner_circle (user_id, member_id)
+               VALUES ($1::uuid, $2::uuid)
+               ON CONFLICT DO NOTHING`,
+              [me.id, memberId]
+            );
+
+            return new Response(JSON.stringify({ success: true }), { headers: jsonHeaders });
+          } catch (err) {
+            console.error("[inner-circle/post]", err.message);
+            return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+          }
+        }
+
+        {
+          const match = path.match(/^\/api\/inner-circle\/([0-9a-f-]{36})$/i);
+
+          if (match && request.method === "DELETE") {
+            const me = await getSessionUser(request, env, url);
+            if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+            try {
+              const memberId = match[1];
+
+              if (!uuidRe.test(memberId)) {
+                return new Response(JSON.stringify({ success: false, error: "BAD_MEMBER" }), { status: 400, headers: jsonHeaders });
+              }
+
+              await queryDatabase(
+                "DELETE FROM inner_circle WHERE user_id = $1::uuid AND member_id = $2::uuid",
+                [me.id, memberId]
+              );
+
+              return new Response(JSON.stringify({ success: true }), { headers: jsonHeaders });
+            } catch (err) {
+              console.error("[inner-circle/delete]", err.message);
+              return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+            }
+          }
+        }
+
+        if (path === "/api/circles" && request.method === "GET") {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+          try {
+            const result = await queryDatabase(
+              `SELECT
+                 c.id,
+                 c.name,
+                 c.created_at,
+                 COUNT(cm.user_id)::int AS member_count
+               FROM circles c
+               LEFT JOIN circle_members cm ON cm.circle_id = c.id
+               WHERE c.owner_id = $1::uuid
+               GROUP BY c.id, c.name, c.created_at
+               ORDER BY c.created_at DESC`,
+              [me.id]
+            );
+
+            return new Response(JSON.stringify({ success: true, data: result.rows || [] }), { headers: jsonHeaders });
+          } catch (err) {
+            console.error("[circles/get]", err.message);
+            return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+          }
+        }
+
+        if (path === "/api/circles" && request.method === "POST") {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+          try {
+            const body = await request.json().catch(() => ({}));
+            const name = typeof body.name === "string" ? body.name.trim().slice(0, 40) : "";
+
+            if (!name) {
+              return new Response(JSON.stringify({ success: false, error: "NAME_REQUIRED" }), { status: 400, headers: jsonHeaders });
+            }
+
+            const result = await queryDatabase(
+              `INSERT INTO circles (owner_id, name)
+               VALUES ($1::uuid, $2)
+               RETURNING id, name, created_at`,
+              [me.id, name]
+            );
+
+            const circle = { ...result.rows[0], member_count: 0 };
+
+            return new Response(JSON.stringify({ success: true, data: circle }), { status: 201, headers: jsonHeaders });
+          } catch (err) {
+            console.error("[circles/post]", err.message);
+            return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+          }
+        }
+
+        {
+          const match = path.match(/^\/api\/circles\/([^/]+)$/);
+
+          if (match && request.method === "GET") {
+            const me = await getSessionUser(request, env, url);
+            if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+            try {
+              const circleId = decodeURIComponent(match[1]);
+
+              const circleResult = await queryDatabase(
+                `SELECT id, name, owner_id, created_at
+                 FROM circles
+                 WHERE id = $1 AND owner_id = $2::uuid
+                 LIMIT 1`,
+                [circleId, me.id]
+              );
+
+              if (!circleResult.rows.length) {
+                return new Response(JSON.stringify({ success: false, error: "NOT_FOUND" }), { status: 404, headers: jsonHeaders });
+              }
+
+              const membersResult = await queryDatabase(
+                `SELECT
+                   p.id,
+                   p.display_name,
+                   p.username,
+                   p.is_verified,
+                   (
+                     SELECT pp.storage_path
+                     FROM profile_photos pp
+                     WHERE pp.user_id = p.id
+                     ORDER BY pp.is_primary DESC, pp.display_order ASC
+                     LIMIT 1
+                   ) AS primary_photo_path,
+                   cm.created_at
+                 FROM circle_members cm
+                 JOIN profiles p ON p.id = cm.user_id
+                 WHERE cm.circle_id = $1
+                 ORDER BY cm.created_at DESC`,
+                [circleId]
+              );
+
+              return new Response(JSON.stringify({
+                success: true,
+                data: {
+                  circle: circleResult.rows[0],
+                  members: membersResult.rows || [],
+                },
+              }), { headers: jsonHeaders });
+            } catch (err) {
+              console.error("[circles/detail]", err.message);
+              return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+            }
+          }
+
+          if (match && request.method === "PATCH") {
+            const me = await getSessionUser(request, env, url);
+            if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+            try {
+              const circleId = decodeURIComponent(match[1]);
+              const body = await request.json().catch(() => ({}));
+              const name = typeof body.name === "string" ? body.name.trim().slice(0, 40) : "";
+
+              if (!name) {
+                return new Response(JSON.stringify({ success: false, error: "NAME_REQUIRED" }), { status: 400, headers: jsonHeaders });
+              }
+
+              const result = await queryDatabase(
+                `UPDATE circles
+                 SET name = $1
+                 WHERE id = $2 AND owner_id = $3::uuid
+                 RETURNING id, name, owner_id, created_at`,
+                [name, circleId, me.id]
+              );
+
+              if (!result.rows.length) {
+                return new Response(JSON.stringify({ success: false, error: "NOT_FOUND" }), { status: 404, headers: jsonHeaders });
+              }
+
+              return new Response(JSON.stringify({ success: true, data: result.rows[0] }), { headers: jsonHeaders });
+            } catch (err) {
+              console.error("[circles/patch]", err.message);
+              return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+            }
+          }
+
+          if (match && request.method === "DELETE") {
+            const me = await getSessionUser(request, env, url);
+            if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+            try {
+              const circleId = decodeURIComponent(match[1]);
+
+              const result = await queryDatabase(
+                "DELETE FROM circles WHERE id = $1 AND owner_id = $2::uuid RETURNING id",
+                [circleId, me.id]
+              );
+
+              if (!result.rows.length) {
+                return new Response(JSON.stringify({ success: false, error: "NOT_FOUND" }), { status: 404, headers: jsonHeaders });
+              }
+
+              return new Response(JSON.stringify({ success: true }), { headers: jsonHeaders });
+            } catch (err) {
+              console.error("[circles/delete]", err.message);
+              return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+            }
+          }
+        }
+
+        {
+          const match = path.match(/^\/api\/circles\/([^/]+)\/members$/);
+
+          if (match && request.method === "POST") {
+            const me = await getSessionUser(request, env, url);
+            if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+            try {
+              const circleId = decodeURIComponent(match[1]);
+              const body = await request.json().catch(() => ({}));
+              const userId = String(body.user_id || "");
+
+              if (!uuidRe.test(userId) || userId === String(me.id)) {
+                return new Response(JSON.stringify({ success: false, error: "BAD_USER" }), { status: 400, headers: jsonHeaders });
+              }
+
+              const owner = await queryDatabase(
+                "SELECT 1 FROM circles WHERE id = $1 AND owner_id = $2::uuid LIMIT 1",
+                [circleId, me.id]
+              );
+
+              if (!owner.rows.length) {
+                return new Response(JSON.stringify({ success: false, error: "NOT_FOUND" }), { status: 404, headers: jsonHeaders });
+              }
+
+              await queryDatabase(
+                `INSERT INTO circle_members (circle_id, user_id)
+                 VALUES ($1, $2::uuid)
+                 ON CONFLICT DO NOTHING`,
+                [circleId, userId]
+              );
+
+              return new Response(JSON.stringify({ success: true }), { headers: jsonHeaders });
+            } catch (err) {
+              console.error("[circles/member-post]", err.message);
+              return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+            }
+          }
+        }
+
+        {
+          const match = path.match(/^\/api\/circles\/([^/]+)\/members\/([0-9a-f-]{36})$/i);
+
+          if (match && request.method === "DELETE") {
+            const me = await getSessionUser(request, env, url);
+            if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jsonHeaders });
+
+            try {
+              const circleId = decodeURIComponent(match[1]);
+              const userId = match[2];
+
+              const owner = await queryDatabase(
+                "SELECT 1 FROM circles WHERE id = $1 AND owner_id = $2::uuid LIMIT 1",
+                [circleId, me.id]
+              );
+
+              if (!owner.rows.length) {
+                return new Response(JSON.stringify({ success: false, error: "NOT_FOUND" }), { status: 404, headers: jsonHeaders });
+              }
+
+              await queryDatabase(
+                "DELETE FROM circle_members WHERE circle_id = $1 AND user_id = $2::uuid",
+                [circleId, userId]
+              );
+
+              return new Response(JSON.stringify({ success: true }), { headers: jsonHeaders });
+            } catch (err) {
+              console.error("[circles/member-delete]", err.message);
+              return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: jsonHeaders });
+            }
+          }
         }
       }
 

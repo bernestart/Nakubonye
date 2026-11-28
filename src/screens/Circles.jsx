@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { ArrowLeft, Plus, X, Layers, ChevronRight } from "lucide-react"
-import { supabase } from "../lib/supabase"
+import { API_BASE_URL } from "../lib/api"
 import { useAuth } from "../lib/auth"
 import { tap } from "../lib/haptic"
 import BrandGlow from "../components/BrandGlow"
@@ -20,50 +20,107 @@ export default function Circles() {
 
   async function load() {
     if (!myId) return
-    setLoading(true)
-    const { data: rows } = await supabase
-      .from("circles")
-      .select("id, name, created_at")
-      .eq("owner_id", myId)
-      .order("created_at", { ascending: false })
-    const list = rows || []
-    setCircles(list)
 
-    if (list.length > 0) {
-      const { data: members } = await supabase
-        .from("circle_members")
-        .select("circle_id")
-        .in("circle_id", list.map((c) => c.id))
-      const cm = new Map()
-      ;(members || []).forEach((m) => cm.set(m.circle_id, (cm.get(m.circle_id) || 0) + 1))
-      setMemberCounts(cm)
+    setLoading(true)
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/circles`)
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLES_LOAD_FAILED")
+      }
+
+      const list = Array.isArray(body.data) ? body.data : []
+      const counts = new Map()
+
+      for (const circle of list) {
+        counts.set(circle.id, Number(circle.member_count || 0))
+      }
+
+      setCircles(list)
+      setMemberCounts(counts)
+    } catch (error) {
+      console.error("[circles/load]", error)
+      setCircles([])
+      setMemberCounts(new Map())
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   useEffect(() => { load() }, [myId])
 
   async function create() {
-    const n = newName.trim()
-    if (!n || !myId || busy) return
-    setBusy(true); tap("light")
-    const { data, error } = await supabase
-      .from("circles")
-      .insert({ owner_id: myId, name: n.slice(0, 40) })
-      .select("id, name, created_at")
-      .single()
-    setBusy(false)
-    if (error) { alert(error.message); return }
-    setNewName(""); setCreateOpen(false)
-    setCircles((cur) => [data, ...cur])
-    nav("/circles/" + data.id)
+    const name = newName.trim()
+
+    if (!name || !myId || busy) return
+
+    setBusy(true)
+    tap("light")
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/circles`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.slice(0, 40) }),
+      })
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLE_CREATE_FAILED")
+      }
+
+      const circle = body.data
+
+      setNewName("")
+      setCreateOpen(false)
+      setCircles((current) => [circle, ...current])
+      setMemberCounts((current) => {
+        const next = new Map(current)
+        next.set(circle.id, 0)
+        return next
+      })
+      nav("/circles/" + circle.id)
+    } catch (error) {
+      console.error("[circles/create]", error)
+      alert("Could not create this audience.")
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function remove(id) {
     if (!confirm("Delete this audience?")) return
+
     tap("light")
-    setCircles((cur) => cur.filter((c) => c.id !== id))
-    await supabase.from("circles").delete().eq("id", id).eq("owner_id", myId)
+
+    const previousCircles = circles
+    const previousCounts = memberCounts
+
+    setCircles((current) => current.filter((circle) => circle.id !== id))
+    setMemberCounts((current) => {
+      const next = new Map(current)
+      next.delete(id)
+      return next
+    })
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/circles/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      )
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLE_DELETE_FAILED")
+      }
+    } catch (error) {
+      console.error("[circles/remove]", error)
+      setCircles(previousCircles)
+      setMemberCounts(previousCounts)
+      alert("Could not delete this audience.")
+    }
   }
 
   return (

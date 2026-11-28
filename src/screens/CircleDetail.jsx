@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useNavigate, useParams } from "react-router-dom"
 import { ArrowLeft, Plus, Search, X } from "lucide-react"
-import { supabase } from "../lib/supabase"
+import { API_BASE_URL } from "../lib/api"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
@@ -26,71 +26,183 @@ export default function AudienceDetail() {
 
   async function load() {
     if (!id || !myId) return
+
     setLoading(true)
-    const [cRes, mRes] = await Promise.all([
-      supabase.from("circles").select("id, name, owner_id").eq("id", id).maybeSingle(),
-      supabase.from("circle_members").select("user_id, created_at").eq("circle_id", id).order("created_at", { ascending: false }),
-    ])
-    setAudience(cRes.data || null)
-    setNameDraft(cRes.data?.name || "")
-    const ids = (mRes.data || []).map((r) => r.user_id)
-    let profMap = new Map(), photoMap = new Map()
-    if (ids.length > 0) {
-      const [profs, phs] = await Promise.all([
-        supabase.from("profiles").select("id, display_name, username, is_verified").in("id", ids),
-        supabase.from("profile_photos").select("user_id, storage_path, is_primary, display_order").in("user_id", ids).order("is_primary", { ascending: false }).order("display_order", { ascending: true }),
-      ])
-      ;(profs.data || []).forEach((p) => profMap.set(p.id, p))
-      ;(phs.data || []).forEach((x) => { if (!photoMap.has(x.user_id)) photoMap.set(x.user_id, x.storage_path) })
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/circles/${encodeURIComponent(id)}`
+      )
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLE_LOAD_FAILED")
+      }
+
+      const circle = body.data?.circle || null
+      const rows = Array.isArray(body.data?.members) ? body.data.members : []
+
+      setAudience(circle)
+      setNameDraft(circle?.name || "")
+      setMembers(rows.map((row) => ({
+        id: row.id,
+        _profile: {
+          id: row.id,
+          display_name: row.display_name,
+          username: row.username,
+          is_verified: row.is_verified,
+        },
+        _photo: row.primary_photo_path
+          ? publicPhotoUrl(row.primary_photo_path)
+          : null,
+      })))
+    } catch (error) {
+      console.error("[circle-detail/load]", error)
+      setAudience(null)
+      setMembers([])
+    } finally {
+      setLoading(false)
     }
-    setMembers(ids.map((uid) => ({
-      id: uid,
-      _profile: profMap.get(uid),
-      _photo: photoMap.get(uid) ? publicPhotoUrl(photoMap.get(uid)) : null,
-    })))
-    setLoading(false)
   }
 
   useEffect(() => { load() }, [id, myId])
 
   useEffect(() => {
     if (!searchOpen) return
+
     const q = query.trim()
-    if (q.length < 2) { setResults([]); return }
-    setSearching(true)
-    const t = setTimeout(async () => {
-      const { data } = await supabase
-        .from("profiles")
-        .select("id, display_name, username, is_verified")
-        .or(`display_name.ilike.%${q}%,username.ilike.%${q}%`)
-        .neq("id", myId)
-        .limit(20)
-      const existing = new Set(members.map((m) => m.id))
-      setResults((data || []).filter((u) => !existing.has(u.id)))
+
+    if (q.length < 2) {
+      setResults([])
       setSearching(false)
+      return
+    }
+
+    let cancelled = false
+    setSearching(true)
+
+    const t = setTimeout(async () => {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/search?q=${encodeURIComponent(q)}&limit=20`
+        )
+        const body = await response.json()
+
+        if (!response.ok || body.success === false) {
+          throw new Error(body.error || "SEARCH_FAILED")
+        }
+
+        if (cancelled) return
+
+        const existing = new Set(members.map((member) => member.id))
+        const people = Array.isArray(body.data?.people) ? body.data.people : []
+
+        setResults(people.filter((user) => !existing.has(user.id)))
+      } catch (error) {
+        console.error("[circle search]", error)
+        if (!cancelled) setResults([])
+      } finally {
+        if (!cancelled) setSearching(false)
+      }
     }, 250)
-    return () => clearTimeout(t)
-  }, [query, searchOpen, members, myId])
+
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+    }
+  }, [query, searchOpen, members])
 
   async function add(user) {
     tap("light")
-    setMembers((cur) => [{ id: user.id, _profile: user, _photo: null }, ...cur])
-    setQuery(""); setSearchOpen(false); setResults([])
-    await supabase.from("circle_members").insert({ circle_id: id, user_id: user.id })
+
+    const optimistic = {
+      id: user.id,
+      _profile: user,
+      _photo: user.primary_photo_path
+        ? publicPhotoUrl(user.primary_photo_path)
+        : null,
+    }
+
+    setMembers((current) => [optimistic, ...current])
+    setQuery("")
+    setSearchOpen(false)
+    setResults([])
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/circles/${encodeURIComponent(id)}/members`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_id: user.id }),
+        }
+      )
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLE_MEMBER_ADD_FAILED")
+      }
+    } catch (error) {
+      console.error("[circle-detail/add]", error)
+      setMembers((current) => current.filter((member) => member.id !== user.id))
+      alert("Could not add this person.")
+    }
   }
 
   async function remove(uid) {
     tap("light")
-    setMembers((cur) => cur.filter((m) => m.id !== uid))
-    await supabase.from("circle_members").delete().eq("circle_id", id).eq("user_id", uid)
+
+    const previous = members
+    setMembers((current) => current.filter((member) => member.id !== uid))
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/circles/${encodeURIComponent(id)}/members/${encodeURIComponent(uid)}`,
+        { method: "DELETE" }
+      )
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLE_MEMBER_REMOVE_FAILED")
+      }
+    } catch (error) {
+      console.error("[circle-detail/remove]", error)
+      setMembers(previous)
+      alert("Could not remove this person.")
+    }
   }
 
   async function saveName() {
-    const n = nameDraft.trim()
-    if (!n || !audience) return
+    const name = nameDraft.trim()
+
+    if (!name || !audience) return
+
+    const previous = audience.name
+    const nextName = name.slice(0, 40)
+
     setRenaming(false)
-    setAudience((cur) => ({ ...cur, name: n.slice(0, 40) }))
-    await supabase.from("circles").update({ name: n.slice(0, 40) }).eq("id", id).eq("owner_id", myId)
+    setAudience((current) => ({ ...current, name: nextName }))
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/circles/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: nextName }),
+        }
+      )
+      const body = await response.json()
+
+      if (!response.ok || body.success === false) {
+        throw new Error(body.error || "CIRCLE_RENAME_FAILED")
+      }
+    } catch (error) {
+      console.error("[circle-detail/rename]", error)
+      setAudience((current) => ({ ...current, name: previous }))
+      setNameDraft(previous)
+      alert("Could not rename this audience.")
+    }
   }
 
   return (
