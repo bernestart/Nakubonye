@@ -1004,6 +1004,11 @@ export default {
 
           // P1g: Derive sender from session
           const senderId = String(me.id);
+          // SECURITY 03b8b: only members can post into a community
+          const postCommunityId = String(body.communityId ?? "");
+          if (!/^\d{1,18}$/.test(postCommunityId)) return new Response(JSON.stringify({ success: false, error: "INVALID_COMMUNITY_ID" }), { status: 400, headers: cors });
+          const postMember = await queryDatabase("SELECT 1 FROM community_memberships WHERE community_id = $1::bigint AND user_id = $2::uuid LIMIT 1", [postCommunityId, senderId]);
+          if (!postMember.rows.length) return new Response(JSON.stringify({ success: false, error: "NOT_A_MEMBER" }), { status: 403, headers: cors });
 
           const insertQuery = `
             INSERT INTO community_messages (community_id, sender_id, content, media_url, media_type, media_name, voice_duration_seconds)
@@ -1032,16 +1037,19 @@ export default {
           return new Response(JSON.stringify({ success: true, data: newMessage }), { headers: { ...cors, "Content-Type": "application/json" } });
         }
         if (request.method === "GET") {
-          const communityId = url.searchParams.get("communityId");
-          if (!communityId) return new Response(JSON.stringify({ success: false, error: "communityId required" }), { status: 400, headers: cors });
-          
-          const data = await queryDatabase(`
-            SELECT m.*, p.display_name, p.username 
-            FROM community_messages m
-            LEFT JOIN profiles p ON p.id = m.sender_id
-            WHERE m.community_id = $1 AND m.deleted_at IS NULL
-            ORDER BY m.created_at ASC LIMIT 50
-          `, [communityId]);
+          // SECURITY 03b8b: login + membership required; newest messages, paged
+          const me = await getSessionUser(request, env, url);
+          if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+          const communityId = String(url.searchParams.get("communityId") || "");
+          if (!/^\d{1,18}$/.test(communityId)) return new Response(JSON.stringify({ success: false, error: "INVALID_COMMUNITY_ID" }), { status: 400, headers: cors });
+          const member = await queryDatabase("SELECT 1 FROM community_memberships WHERE community_id = $1::bigint AND user_id = $2::uuid LIMIT 1", [communityId, me.id]);
+          if (!member.rows.length) return new Response(JSON.stringify({ success: false, error: "NOT_A_MEMBER" }), { status: 403, headers: cors });
+          const beforeRaw = String(url.searchParams.get("before") || "");
+          const before = /^\d{1,18}$/.test(beforeRaw) ? beforeRaw : null;
+          const limitRaw = parseInt(url.searchParams.get("limit") || "50", 10);
+          const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 50, 1), 100);
+          const page = await queryDatabase("SELECT m.*, p.display_name, p.username FROM community_messages m LEFT JOIN profiles p ON p.id = m.sender_id WHERE m.community_id = $1::bigint AND m.deleted_at IS NULL AND ($2::bigint IS NULL OR m.id < $2::bigint) ORDER BY m.id DESC LIMIT $3", [communityId, before, limit]);
+          const data = { rows: (page.rows || []).slice().reverse() };
 
           return new Response(JSON.stringify({ success: true, data: data.rows }), { headers: { ...cors, "Content-Type": "application/json" } });
         }
