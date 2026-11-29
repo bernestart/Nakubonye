@@ -3120,40 +3120,108 @@ export default {
       }
 
       // 25. PHASE T2: Community Actions
-      if (path === "/api/community/action" && request.method === "POST") {
-        try {
-          const body = await request.json();
-          const { action, communityId, userId, messageId, viewedBy, pinData } = body;
+      // SECURITY 03b8c: identity comes only from the session. Membership is required.
+      // The community is found from the message itself, never trusted from the client.
+      {
+        const jsonHeaders = { ...cors, "Content-Type": "application/json" };
+        const reply = (status, payload) => new Response(JSON.stringify(payload), { status, headers: jsonHeaders });
+        const isId = (v) => /^\d{1,18}$/.test(String(v ?? ""));
+        const isMember = async (communityId, userId) => {
+          const r = await queryDatabase("SELECT 1 FROM community_memberships WHERE community_id = $1::bigint AND user_id = $2::uuid LIMIT 1", [String(communityId), String(userId)]);
+          return r.rows.length > 0;
+        };
+        const findMessage = async (messageId) => {
+          const r = await queryDatabase("SELECT community_id, sender_id FROM community_messages WHERE id = $1::bigint LIMIT 1", [String(messageId)]);
+          return r.rows[0] || null;
+        };
 
-          if (action === 'view_once') await queryDatabase(`UPDATE community_messages SET viewed_by = $1 WHERE id = $2`, [JSON.stringify(viewedBy), messageId]);
-          if (action === 'unsend') await queryDatabase(`UPDATE community_messages SET deleted_at = NOW(), content = '', media_url = null WHERE id = $1 AND sender_id = $2`, [messageId, userId]);
-          if (action === 'mute') await queryDatabase(`INSERT INTO community_mutes (community_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [communityId, userId]);
-          if (action === 'unmute') await queryDatabase(`DELETE FROM community_mutes WHERE community_id = $1 AND user_id = $2`, [communityId, userId]);
-          if (action === 'clear') await queryDatabase(`INSERT INTO community_clears (community_id, user_id, cleared_at) VALUES ($1, $2, NOW()) ON CONFLICT (community_id, user_id) DO UPDATE SET cleared_at = NOW()`, [communityId, userId]);
-          if (action === 'unpin') await queryDatabase(`DELETE FROM community_pinned_messages WHERE community_id = $1`, [communityId]);
-          if (action === 'pin' && pinData) await queryDatabase(`INSERT INTO community_pinned_messages (community_id, message_id, pinned_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [communityId, pinData.messageId, userId]);
-          if (action === 'highlight') await queryDatabase(`UPDATE community_messages SET is_highlighted = true WHERE id = $1`, [messageId]);
+        if (path === "/api/community/action" && request.method === "POST") {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return reply(401, { success: false, error: "UNAUTHENTICATED" });
+          try {
+            const body = await request.json().catch(() => ({}));
+            const action = String(body.action || "");
 
-          return new Response(JSON.stringify({ success: true }), { headers: cors });
-        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
-      }
+            if (["mute", "unmute", "clear", "unpin"].includes(action)) {
+              if (!isId(body.communityId)) return reply(400, { success: false, error: "INVALID_COMMUNITY_ID" });
+              const communityId = String(body.communityId);
+              if (!(await isMember(communityId, me.id))) return reply(403, { success: false, error: "NOT_A_MEMBER" });
 
-      // 26. PHASE T2: Community Reactions
-      if (path === "/api/community/reactions" && request.method === "POST") {
-        try {
-          const { action, messageId, userId, reaction } = await request.json();
-          if (action === 'remove') await queryDatabase(`DELETE FROM community_message_reactions WHERE message_id = $1 AND user_id = $2`, [messageId, userId]);
-          if (action === 'update') await queryDatabase(`UPDATE community_message_reactions SET reaction = $1 WHERE message_id = $2 AND user_id = $3`, [reaction, messageId, userId]);
-          if (action === 'insert') await queryDatabase(`INSERT INTO community_message_reactions (message_id, user_id, reaction) VALUES ($1, $2, $3)`, [messageId, userId, reaction]);
-          if (action === 'get') {
-            const res = await queryDatabase(`SELECT message_id, user_id, reaction FROM community_message_reactions WHERE message_id = $1`, [messageId]);
-            return new Response(JSON.stringify({ success: true, data: res.rows }), { headers: cors });
+              if (action === "mute") await queryDatabase("INSERT INTO community_mutes (community_id, user_id) VALUES ($1::bigint, $2::uuid) ON CONFLICT DO NOTHING", [communityId, me.id]);
+              if (action === "unmute") await queryDatabase("DELETE FROM community_mutes WHERE community_id = $1::bigint AND user_id = $2::uuid", [communityId, me.id]);
+              if (action === "clear") await queryDatabase("INSERT INTO community_clears (community_id, user_id, cleared_at) VALUES ($1::bigint, $2::uuid, NOW()) ON CONFLICT (community_id, user_id) DO UPDATE SET cleared_at = NOW()", [communityId, me.id]);
+              if (action === "unpin") await queryDatabase("DELETE FROM community_pinned_messages WHERE community_id = $1::bigint", [communityId]);
+              return reply(200, { success: true });
+            }
+
+            if (["view_once", "unsend", "highlight", "pin"].includes(action)) {
+              const rawMessageId = action === "pin" ? body.pinData?.messageId : body.messageId;
+              if (!isId(rawMessageId)) return reply(400, { success: false, error: "INVALID_MESSAGE_ID" });
+              const messageId = String(rawMessageId);
+
+              const msg = await findMessage(messageId);
+              if (!msg) return reply(404, { success: false, error: "NOT_FOUND" });
+              if (!(await isMember(msg.community_id, me.id))) return reply(403, { success: false, error: "NOT_A_MEMBER" });
+
+              if (action === "view_once") {
+                await queryDatabase("UPDATE community_messages SET viewed_by = array_append(COALESCE(viewed_by, ARRAY[]::uuid[]), $2::uuid) WHERE id = $1::bigint AND NOT ($2::uuid = ANY(COALESCE(viewed_by, ARRAY[]::uuid[])))", [messageId, me.id]);
+              }
+              if (action === "unsend") {
+                const r = await queryDatabase("UPDATE community_messages SET deleted_at = NOW(), content = '', media_url = NULL WHERE id = $1::bigint AND sender_id = $2::uuid AND deleted_at IS NULL RETURNING id", [messageId, me.id]);
+                if (!r.rows.length) return reply(403, { success: false, error: "FORBIDDEN" });
+              }
+              if (action === "highlight") {
+                const r = await queryDatabase("UPDATE community_messages SET is_highlighted = true WHERE id = $1::bigint AND sender_id = $2::uuid RETURNING id", [messageId, me.id]);
+                if (!r.rows.length) return reply(403, { success: false, error: "FORBIDDEN" });
+              }
+              if (action === "pin") {
+                await queryDatabase("INSERT INTO community_pinned_messages (community_id, message_id, pinned_by) VALUES ($1::bigint, $2::bigint, $3::uuid) ON CONFLICT DO NOTHING", [String(msg.community_id), messageId, me.id]);
+              }
+              return reply(200, { success: true });
+            }
+
+            return reply(400, { success: false, error: "UNKNOWN_ACTION" });
+          } catch (err) {
+            console.error("[community/action]", err.message);
+            return reply(500, { success: false, error: "COMMUNITY_ACTION_FAILED" });
           }
-          return new Response(JSON.stringify({ success: true }), { headers: cors });
-        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+        }
+
+        // 26. PHASE T2: Community Reactions
+        if (path === "/api/community/reactions" && request.method === "POST") {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return reply(401, { success: false, error: "UNAUTHENTICATED" });
+          try {
+            const body = await request.json().catch(() => ({}));
+            const action = String(body.action || "");
+            if (!["get", "insert", "update", "remove"].includes(action)) return reply(400, { success: false, error: "UNKNOWN_ACTION" });
+            if (!isId(body.messageId)) return reply(400, { success: false, error: "INVALID_MESSAGE_ID" });
+            const messageId = String(body.messageId);
+
+            const msg = await findMessage(messageId);
+            if (!msg) return reply(404, { success: false, error: "NOT_FOUND" });
+            if (!(await isMember(msg.community_id, me.id))) return reply(403, { success: false, error: "NOT_A_MEMBER" });
+
+            if (action === "get") {
+              const res = await queryDatabase("SELECT message_id, user_id, reaction FROM community_message_reactions WHERE message_id = $1::bigint LIMIT 500", [messageId]);
+              return reply(200, { success: true, data: res.rows });
+            }
+            if (action === "remove") {
+              await queryDatabase("DELETE FROM community_message_reactions WHERE message_id = $1::bigint AND user_id = $2::uuid", [messageId, me.id]);
+              return reply(200, { success: true });
+            }
+            const reaction = typeof body.reaction === "string" ? body.reaction.trim() : "";
+            if (!reaction || reaction.length > 32) return reply(400, { success: false, error: "INVALID_REACTION" });
+            await queryDatabase("INSERT INTO community_message_reactions (message_id, user_id, reaction) VALUES ($1::bigint, $2::uuid, $3) ON CONFLICT (message_id, user_id) DO UPDATE SET reaction = EXCLUDED.reaction", [messageId, me.id, reaction]);
+            return reply(200, { success: true });
+          } catch (err) {
+            console.error("[community/reactions]", err.message);
+            return reply(500, { success: false, error: "COMMUNITY_REACTION_FAILED" });
+          }
+        }
       }
 
-      
+
       // 27. PHASE T3: Profile Edit Load
       if (path === "/api/profile/edit/load" && request.method === "GET") {
         try {
