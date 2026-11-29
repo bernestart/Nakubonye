@@ -183,82 +183,92 @@ P1.5, P1.6 independent, mostly done.
 **Next:** Chrome test (7-step sequence) → flip flags → rate limits → idempotency → Phase 5 observability → T2 supabase cleanup.
 
 <!-- T3.5-STATUS-START -->
-## 🚧 T3.5 — SUPABASE PURGE STATUS (auto-generated, do not hand-edit)
+## 🚧 T3.5 — SUPABASE PURGE STATUS
 
-**Last updated:** 2026-11-27
+**Last updated:** 2026-11-29
 **Purpose:** Handoff context for any AI or engineer continuing the migration. Read this BEFORE making changes.
 
 ### Current state
 
-| Metric | Start T3.5 | Now |
-|---|---|---|
-| Supabase calls in `src/` | 635 | ~541 |
-| Worker endpoints in `backend/_worker.js` | 37 | 64 |
-| Files fully clean (0 supabase calls) | 4 | 12+ |
-| Batches shipped | 0 | 12 (01a–01k + 02/02b) |
-| Reverts needed | 0 | 0 |
+| Metric | Value |
+|---|---|
+| Supabase calls in `src/` (corrected counter) | 499 |
+| Files with Supabase calls | 117 |
+| Highest endpoint number in `backend/_worker.js` | #73 |
+| Last known-good commit | `5187b69` fix(boot) |
+| App tested on real phone | ✅ 2026-11-29 (login, community chat, timer, Favorites, Circles) |
+
+**Counter note:** older numbers (635, 541, 508) used a regex that missed `supabase.auth.*`, `supabase.storage.*` and `supabase.channel(`. They are NOT comparable with 499. Always count with the regex in `audit-for-handoff.cjs`:
+`/\bsupabase\s*\.\s*(?:(?:from|rpc|channel)\s*\(|(?:auth|storage)\s*\.)/g`
 
 ### Batches shipped (append-only history)
 
-| Batch | Scope | Result | Endpoints added |
-|---|---|---|---|
-| 01a | Settings (6 files: NotificationSettings, PrivacySettings, MutedWords, MutedUsers, BlockedList, MessagingSettings) | 7 calls killed | +6 |
-| 01b | Settings cont. (MessagingSettings Promise.all, BlockConfirm, usePresence, MutedUsers bulk) | 10 calls killed | +6 |
-| 01c | story_hides + connections aggregation + profiles-photos extend | 7 calls killed | +2 |
-| 01d | ProfileConnections RPCs (get_suggested_people, like_user) + ProfileEditSheet music_genres | 3 calls killed | +3 |
-| 01e | Preview.jsx 10-query Promise.all → 1 endpoint + toggle_creator + interests + reels bulk | 13 calls killed | +3 |
-| 01f | Preview.jsx post stats (personal + community reactions/comments) | 4 calls killed | +1 |
-| 01g | Preview.jsx dynamic table reaction toggle (fully clean) | 2 calls killed | +1 |
-| 01h | ProfileEditSheet details → /api/profile/me PATCH (fully clean) | 1 call killed | 0 (reuse) |
-| 01i | dataExport.js 18-call Promise.all → /api/user/data-export (fully clean) | 18 calls killed | +1 |
-| 01j | Admin.jsx 22 admin_* RPCs → /api/admin/rpc proxy | 22 calls killed | +1 |
-| 01k | Admin.jsx app_config + dynamic soft-delete | 2 calls killed (2 remain: storage signed URL + post_reports) | +2 |
-| 02/02b | notifSync + deviceToken + AppHeader cleanup + device_tokens endpoints | 6 calls killed | +2 |
+| Batch | Scope | Result |
+|---|---|---|
+| 01a–01k | Settings, profile, Preview, data export, Admin RPC proxy | see git history |
+| 02/02b | notifSync, deviceToken, AppHeader, device_tokens endpoints | done |
+| 03a–03a2c | Communities, CommunityFeed fully clean | done |
+| 03b1–03b5 | Groups: timer, media, members, mentions, pinned, create, join, kick, roles, AddGroupMembers | done |
+| 03b6 | InnerCircle, Circles, CircleDetail → BFF (endpoint #72) | 0 Supabase calls in those 3 screens |
+| 03b7 | CommunityChat mention search (members only, max 8) + timer (owner/admin only) (endpoint #73) | done |
+| 03b8a | /api/community/state: session identity, membership required, 3 requests → 1, hardcoded URLs → API_BASE_URL | done |
+| 03b8b | /api/community/messages: login + membership for read and send, newest first, max 100 per page, `before` cursor | done |
+| boot fix | src/main.jsx: restored `ReactDOM.createRoot` that an old crash-reporter patch had split | app opens again |
 
-### Batches remaining (queue)
+### Next phases (in order)
 
-| # | Scope | Files | Est. calls | Status |
-|---|---|---|---|---|
-| 03 | Communities + groups | ~18 | ~76 | ⏳ next |
-| 04 | Marketplace + services + events | ~15 | ~40 | ⏳ queued |
-| 05 | Stories + reels + drafts | ~12 | ~28 | ⏳ queued |
-| 06 | Verification + monetization + rewards | ~8 | ~30 | ⏳ queued (uses /api/admin/rpc pattern) |
-| 07 | Auth (passkeys + Brevo OTP) | ~8 | ~14 | ⏳ final — needs BREVO_API_KEY in .env |
-| 01l | EditProfile.jsx (storage + albums) | 1 | 13 | 🚫 deferred — file migration decision needed |
-| 01m | Admin.jsx (signed URL + post_reports tail) | 1 | 2 | 🚫 deferred — file migration + re-audit |
+| # | Scope | Status |
+|---|---|---|
+| 03b8c | Secure /api/community/action + /api/community/reactions: session identity, membership, roles for pin/unpin, sender-only unsend | ⏳ next |
+| 03b8d | Block banned users (community_bans) in all community membership checks | ⏳ |
+| 03b8e | Likes route trusts client userId → session identity; live community messages show sender as "User" | ⏳ |
+| 03b9 | can-add-to-group: fail-closed in Worker and AddGroupMembers.jsx | ⏳ |
+| 04 | Marketplace + services + events | ⏳ queued |
+| 05 | Stories + reels + drafts | ⏳ queued |
+| 06 | Verification + monetization + rewards | ⏳ queued |
+| 07 | Auth (passkeys + Brevo OTP) | ⏳ |
+| 01l | EditProfile.jsx (storage + albums) | 🚫 deferred: file migration decision |
+| 01m | Admin.jsx (signed URL + post_reports) | 🚫 deferred |
+| UX | Facebook-style start: logged-out users land directly on login screen with "Create new account" | ⏳ after migration |
+| FINAL | Full audit phase: security + high scale (see list below) | ⏳ last |
+
+### Final audit list (collected during migration)
+
+- Crash reporter in src/main.jsx and presence call use hardcoded `nakubonye.bernestart.workers.dev` → use API_BASE_URL.
+- CommunityChat WebSocket uses hardcoded `wss://` URL → derive from API_BASE_URL or WS_BASE_URL.
+- CI: build passed while the app was broken at startup → add a smoke test that opens the built app.
+- Better Auth `trustedOrigins "*"` (P11).
+- Login plan mismatch: P11 says Google + Resend; locked decision is Passkeys + Brevo.
+- Every request calls getSessionUser() (DB round trip) → short-lived verified tokens at the edge.
+- Postgres connections per request → Hyperdrive pooling.
+- /api/search uses ILIKE '%q%' → prefix or trigram index before scale.
+- Manually created index `idx_community_memberships_community_user` must be recorded in a migration. Redundant `community_memberships_community_idx` (check usage first).
+- No DDL in the SQL console unless the same statement is committed in a migration file.
+- New enforcement must ship log-only behind a flag once real users exist (ROADMAP rule 3).
 
 ### Auth decision (locked)
 
-- **Primary:** **Passkeys (WebAuthn)** — free forever, no SMS fees, scales to billions
-- **Fallback:** **Brevo** email OTP — 300/day free, ~9k/mo, **no custom domain required** (verify a single sender email like `you@gmail.com`)
-- **Scale flip:** Buy `nakubonye.com` (~$10/yr) once volume exceeds 300 signups/day → swap to Resend/SES ($0 at that volume) → keep Brevo code path as backup
-- **Rejected:** Resend without domain (owner-only), Phone/SMS (costs $5k–50k/mo at scale)
+- **Primary:** Passkeys (WebAuthn).
+- **Fallback:** Brevo email OTP (300/day free, no custom domain).
+- **Before real users create passkeys:** buy `nakubonye.com`. Passkeys are tied to the domain; moving later forces every user to re-enroll.
+- **Rejected:** Resend without domain, Phone/SMS.
 
 ### Workflow conventions (do not violate)
 
-1. **Every patch uses `fetch()`** — `src/lib/authFetch.js` monkey-patches `window.fetch` to inject Bearer token for `API_BASE_URL` calls. No per-callsite auth needed.
-2. **Never run `npm run build` locally** — GitHub Actions builds the APK on push. Flow: dry-run → apply → `npx vite build` (compile check) → commit → push.
-3. **Anchor-based patches only** — `node batch-XXX.cjs --dry-run` first. Abort on any `❌ anchor not found` or `❌ anchor ambiguous`. Never partially apply a file.
-4. **Endpoint insertion point** — always insert new routes in `backend/_worker.js` before the final tail:
-   `return new Response(JSON.stringify({ success: true, message: "Nakubonye API Gateway is Live" }), ...)`
-5. **Endpoint numbering** — sequential in comments (currently at #47 in `_worker.js`).
-6. **URL pattern** — `fetch(`${API_BASE_URL}/api/...`)` — `API_BASE_URL` from `src/lib/api`. Never hardcode `nakubonye.bernestart.workers.dev`.
-7. **Never ask for `.env` contents** — use `import.meta.env.VITE_*` on frontend, `env.*` bindings on Worker.
-8. **One batch = one commit + push** — keeps builds reviewable, rollback trivial (`git revert HEAD`).
-
-### Known-good recent commits
-
-- `3f2d05c` feat: production release — WebRTC calls, rate limiting, OTP auth, BFF migrations
-- `b82bec0` feat(security): add Upstash Redis rate limiting for API, Auth, and Messages
-- `3630b05` fix(security): move rate limiter to the top of request lifecycle
-- `04879e8` feat(settings): batch-01a — 7 calls to endpoints
+1. Work phase by phase, one step per message, one command at a time. Every command starts with `cd ~/nakubonye-v2`.
+2. Patches are Node scripts only (never Python), exact anchors, `--dry-run` first, all-or-nothing writes.
+3. Flow: dry-run → apply → `npx vite build` → checks → commit → push. Never `npm run build` locally; GitHub Actions builds the APK.
+4. One batch = one commit + push.
+5. Never trust client-provided identity. Derive it from `getSessionUser()`. Permission checks fail closed.
+6. New Worker routes go before the final `Nakubonye API Gateway is Live` response. Next endpoint number: #74.
+7. Frontend uses `fetch(`${API_BASE_URL}/api/...`)`. Never hardcode the Worker domain.
+8. Never ask for `.env` contents. Never paste secrets.
+9. Test on a real phone after any change to startup, auth or chat.
 
 ### If you are a new AI picking this up
 
 1. Read this whole block first.
-2. Run `grep -rcE 'supabase\s*\.\s*(from|rpc)' src/ | awk -F: '{s+=$2} END {print s}'` — compare against **~541** above. If it doesn't match, work has happened since this was written — audit before patching.
-3. Continue from the **next uncompleted batch** in the queue table.
-4. If a batch's anchors fail 3× — do `sed -n 'L1,L2p' file | cat -A` dump of the region and rewrite the regex against real bytes (not what you remember).
-5. **Never assume a file is clean** based on prior audits — re-grep before patching.
-
+2. Run `node audit-for-handoff.cjs` and compare the Supabase count with 499.
+3. Continue from the first ⏳ row in "Next phases".
+4. Never assume a file is clean. Re-grep before patching.
 <!-- T3.5-STATUS-END -->
