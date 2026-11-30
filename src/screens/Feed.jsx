@@ -57,6 +57,7 @@ function canSeePost(post, ctx) {
 }
 
 export default function Feed() {
+  const queryClient = useQueryClient();
   const realtimeDebounceRef = useRef(null)
   const nav = useNavigate()
   const { session, profile } = useAuth()
