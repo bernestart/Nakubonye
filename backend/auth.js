@@ -74,6 +74,19 @@ function createNeonAdapter(env) {
       const table = MODEL_TO_TABLE[model];
       await q(`DELETE FROM "${table}" WHERE ${buildWhere(where, 1)}`, where.map(w => w.value));
     },
+    async deleteMany({ model, where }) {
+      const table = MODEL_TO_TABLE[model];
+      const res = await q(`DELETE FROM "${table}" WHERE ${buildWhere(where, 1)}`, where.map(w => w.value));
+      return res.rowCount ?? (res.rows ? res.rows.length : 0);
+    },
+    async updateMany({ model, where, update }) {
+      const table = MODEL_TO_TABLE[model];
+      const setFields = Object.keys(update);
+      const setClause = setFields.map((k, i) => `"${k}" = $${i + 1}`).join(", ");
+      const whereClause = buildWhere(where, setFields.length + 1);
+      const res = await q(`UPDATE "${table}" SET ${setClause} WHERE ${whereClause} RETURNING *`, [...Object.values(update), ...where.map(w => w.value)]);
+      return res.rows ? res.rows.length : 0;
+    },
     async count({ model, where = [] }) {
       const table = MODEL_TO_TABLE[model];
       const w = where.length ? `WHERE ${buildWhere(where, 1)}` : "";
