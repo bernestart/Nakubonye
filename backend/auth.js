@@ -113,18 +113,20 @@ export function getAuth(env) {
       emailOTP({
         sendVerificationOnSignUp: true,
         async sendVerificationOTP({ email, otp, type }) {
-          if (!env.RESEND_API_KEY) { console.error("RESEND_API_KEY not set"); return; }
-          const r = await fetch("https://api.resend.com/emails", {
+          // Brevo transactional email. Key and sender live in Cloudflare secrets.
+          if (!env.BREVO_API_KEY || !env.BREVO_SENDER_EMAIL) { console.error("[otp] BREVO_API_KEY or BREVO_SENDER_EMAIL not set"); return; }
+          const purpose = type === "sign-in" ? "login" : type === "forget-password" ? "password reset" : "verification";
+          const r = await fetch("https://api.brevo.com/v3/smtp/email", {
             method: "POST",
-            headers: { "Authorization": `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json" },
+            headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json", "accept": "application/json" },
             body: JSON.stringify({
-              from: "Nakubonye <noreply@nakubonye.com>",
-              to: email,
-              subject: `Your Nakubonye ${type} code: ${otp}`,
-              text: `Your verification code is: ${otp}\n\nThis code expires in 5 minutes.\n\n— Nakubonye`
+              sender: { name: "Nakubonye", email: env.BREVO_SENDER_EMAIL },
+              to: [{ email }],
+              subject: "Your Nakubonye " + purpose + " code: " + otp,
+              textContent: "Your Nakubonye " + purpose + " code is: " + otp + "\n\nThis code expires in 5 minutes. If you did not ask for it, ignore this email.\n\nNakubonye"
             })
           });
-          if (!r.ok) console.error("Resend error:", await r.text());
+          if (!r.ok) console.error("[otp] Brevo error " + r.status + ": " + (await r.text()).slice(0, 200));
         }
       })
     ]
