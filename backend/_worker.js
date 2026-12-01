@@ -3942,7 +3942,7 @@ export default {
           if (String(b.confirm || "").trim().toUpperCase() !== "DELETE") {
             return new Response(JSON.stringify({ success: false, error: "CONFIRM_REQUIRED" }), { status: 400, headers: jh });
           }
-          const owned = await queryDatabase(`SELECT 1 FROM communities WHERE created_by = $1::uuid LIMIT 1`, [me.id]);
+          const owned = await queryDatabase(`SELECT 1 FROM community_memberships WHERE user_id = $1::uuid AND role = 'owner' LIMIT 1`, [me.id]);
           const ownedRows = Array.isArray(owned) ? owned : ((owned && owned.rows) || []);
           if (ownedRows.length > 0) {
             return new Response(JSON.stringify({ success: false, error: "OWNS_COMMUNITIES" }), { status: 409, headers: jh });
