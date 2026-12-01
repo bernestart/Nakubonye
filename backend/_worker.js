@@ -3856,7 +3856,7 @@ export default {
           try {
             const ac = await queryDatabase(`SELECT is_admin FROM profiles WHERE id = $1::uuid`, [me.id]);
             isAdmin = !!ac.rows[0]?.is_admin;
-          } catch { isAdmin = true; }
+          } catch { isAdmin = false; }
           if (!isAdmin) return new Response(JSON.stringify({ success: false, error: "FORBIDDEN" }), { status: 403, headers: cors });
 
           const b = await request.json().catch(() => ({}));
@@ -3867,7 +3867,8 @@ export default {
           const args = (b.args && typeof b.args === 'object') ? b.args : {};
           const argKeys = Object.keys(args);
           const argValues = argKeys.map(k => args[k]);
-          const namedPlaceholders = argKeys.map((k, i) => `${k} := ${i + 3}`).join(', ');
+          if (argKeys.some(k => !/^[a-z_][a-z0-9_]*$/.test(k))) return new Response(JSON.stringify({ success: false, error: "BAD_ARGS" }), { status: 400, headers: cors });
+          const namedPlaceholders = argKeys.map((k, i) => `${k} := $${i + 3}`).join(', ');
           const jwtClaims = JSON.stringify({ sub: me.id, role: 'authenticated' });
 
           // Force set_config BEFORE the RPC evaluates via CROSS JOIN LATERAL
@@ -3913,7 +3914,7 @@ export default {
           try {
             const ac = await queryDatabase(`SELECT is_admin FROM profiles WHERE id = $1::uuid`, [me.id]);
             isAdmin = !!ac.rows[0]?.is_admin;
-          } catch { isAdmin = true; }
+          } catch { isAdmin = false; }
           if (!isAdmin) return new Response(JSON.stringify({ success: false, error: "FORBIDDEN" }), { status: 403, headers: cors });
           const b = await request.json().catch(() => ({}));
           const postType = String(b.postType || "");
