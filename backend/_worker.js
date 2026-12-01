@@ -3931,6 +3931,41 @@ export default {
       }
 
 
+      // 48. POST /api/account/delete — permanently delete my account.
+      // Meta rule: messages stay (sender_id -> NULL via 0001 migration), everything else cascades from profiles.
+      if (path === "/api/account/delete" && request.method === "POST") {
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: jh });
+        try {
+          const b = await request.json().catch(() => ({}));
+          if (String(b.confirm || "").trim().toUpperCase() !== "DELETE") {
+            return new Response(JSON.stringify({ success: false, error: "CONFIRM_REQUIRED" }), { status: 400, headers: jh });
+          }
+          const owned = await queryDatabase(`SELECT 1 FROM communities WHERE created_by = $1::uuid LIMIT 1`, [me.id]);
+          const ownedRows = Array.isArray(owned) ? owned : ((owned && owned.rows) || []);
+          if (ownedRows.length > 0) {
+            return new Response(JSON.stringify({ success: false, error: "OWNS_COMMUNITIES" }), { status: 409, headers: jh });
+          }
+          const email = String(me.email || "").toLowerCase();
+          await queryDatabase(
+            `WITH d_tokens AS (DELETE FROM device_tokens WHERE user_id = $1::uuid),
+                  d_profile AS (DELETE FROM profiles WHERE id = $1::uuid),
+                  d_sessions AS (DELETE FROM session WHERE "userId"::text = $2),
+                  d_accounts AS (DELETE FROM account WHERE "userId"::text = $2),
+                  d_verif AS (DELETE FROM verification WHERE lower(identifier) IN
+                    ('email-verification-otp-' || $3, 'sign-in-otp-' || $3, 'forget-password-otp-' || $3))
+             DELETE FROM "user" WHERE id::text = $2`,
+            [me.id, me.id, email]
+          );
+          for (const [k, v] of SESS_CACHE) { if (v.user && v.user.id === me.id) SESS_CACHE.delete(k); }
+          return new Response(JSON.stringify({ success: true }), { headers: jh });
+        } catch (err) {
+          console.error("[account/delete] failed", err && err.message);
+          return new Response(JSON.stringify({ success: false, error: "DELETE_FAILED" }), { status: 500, headers: jh });
+        }
+      }
+
       // 46. POST /api/device-tokens/deactivate — delete all device tokens for me
       if (path === "/api/device-tokens/deactivate" && request.method === "POST") {
         const me = await getSessionUser(request, env, url);
