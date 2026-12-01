@@ -4,6 +4,7 @@ import { BellOff, X, Pencil, Users, Trash2, Flag, EyeOff, Link2, Bookmark , Cloc
 import { supabase } from "../lib/supabase"
 import { useAuth } from "../lib/auth"
 import { tap } from "../lib/haptic"
+import { API_BASE_URL } from '../lib/api';
 
 const AUDIENCES = [
   { id: "public",  label: "Everyone" },
@@ -34,7 +35,8 @@ export default function PostActionsSheet({ post, onClose, onDeleted, onUpdated, 
     }
     if (!confirm("Delete this post permanently?")) return
     setBusy(true); setError("")
-    const { error: err } = await supabase.rpc("delete_my_user_post", { p_post_id: post.id })
+    const delRes = await fetch(`${API_BASE_URL}/api/posts/${post.id}`, { method: 'DELETE' }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+    const err = delRes.success ? null : { message: delRes.error || 'Delete failed' }
     setBusy(false)
     if (err) { setError(err.message); return }
     onDeleted?.(post.id)
@@ -44,10 +46,12 @@ export default function PostActionsSheet({ post, onClose, onDeleted, onUpdated, 
   async function saveEdit() {
     if (!isPersonal) { setError("Editing is only available for personal posts."); return }
     setBusy(true); setError("")
-    const { error: err } = await supabase.rpc("update_my_user_post", {
-      p_post_id: post.id,
-      p_content: content.trim() || null,
-    })
+    const updRes = await fetch(`${API_BASE_URL}/api/posts/${post.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: content.trim() || null })
+    }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+    const err = updRes.success ? null : { message: updRes.error || 'Update failed' }
     setBusy(false)
     if (err) { setError(err.message); return }
     onUpdated?.({ ...post, content: content.trim() || null })
@@ -56,10 +60,12 @@ export default function PostActionsSheet({ post, onClose, onDeleted, onUpdated, 
 
   async function changeAudience(aud) {
     setBusy(true); setError("")
-    const { error: err } = await supabase.rpc("update_my_user_post", {
-      p_post_id: post.id,
-      p_audience: aud,
-    })
+    const updRes = await fetch(`${API_BASE_URL}/api/posts/${post.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audience: aud })
+    }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+    const err = updRes.success ? null : { message: updRes.error || 'Update failed' }
     setBusy(false)
     if (err) { setError(err.message); return }
     onUpdated?.({ ...post, audience: aud })
@@ -77,22 +83,24 @@ export default function PostActionsSheet({ post, onClose, onDeleted, onUpdated, 
     tap("light")
     setBusy(true); setError("")
     if (saved) {
-      const { error: err } = await supabase.from("post_saves")
-        .delete()
-        .eq("post_id", post.id)
-        .eq("post_type", post._source)
-        .eq("user_id", myId)
+      const saveRes = await fetch(`${API_BASE_URL}/api/post-saves`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'unsave', post_id: post.id, post_type: post._source })
+      }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+      const err = saveRes.success ? null : { message: saveRes.error || 'Unsave failed' }
       setBusy(false)
       if (err) { setError(err.message); return }
       setSaved(false)
       onSaved?.(false, post)
       onClose?.()
     } else {
-      const { error: err } = await supabase.from("post_saves").insert({
-        post_id: post.id,
-        post_type: post._source,
-        user_id: myId,
-      })
+      const saveRes = await fetch(`${API_BASE_URL}/api/post-saves`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'save', post_id: post.id, post_type: post._source })
+      }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+      const err = saveRes.success ? null : { message: saveRes.error || 'Save failed' }
       setBusy(false)
       if (err && !err.message.includes("duplicate")) { setError(err.message); return }
       setSaved(true)
@@ -154,11 +162,12 @@ export default function PostActionsSheet({ post, onClose, onDeleted, onUpdated, 
     if (!myId) return
     if (!confirm("Hide this post? You won't see it again.")) return
     setBusy(true); setError("")
-    const { error: err } = await supabase.from("post_hides").insert({
-      post_id: post.id,
-      post_type: post._source,
-      user_id: myId,
-    })
+    const hideRes = await fetch(`${API_BASE_URL}/api/post-hides`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ post_id: post.id, post_type: post._source })
+    }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+    const err = hideRes.success ? null : { message: hideRes.error || 'Hide failed' }
     setBusy(false)
     if (err && !err.message.includes("duplicate")) { setError(err.message); return }
     onDeleted?.(post.id)
@@ -168,13 +177,12 @@ export default function PostActionsSheet({ post, onClose, onDeleted, onUpdated, 
   async function submitReport() {
     if (!myId || !reportReason) return
     setBusy(true); setError("")
-    const { error: err } = await supabase.from("post_reports").insert({
-      post_id: post.id,
-      post_type: post._source,
-      reporter_id: myId,
-      reason: reportReason,
-      details: reportDetails.trim() || null,
-    })
+    const repRes = await fetch(`${API_BASE_URL}/api/post-reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ post_id: post.id, post_type: post._source, reason: reportReason })
+    }).then(r => r.json()).catch(e => ({ success: false, error: e.message }))
+    const err = repRes.success ? null : { message: repRes.error || 'Report failed' }
     setBusy(false)
     if (err) { setError(err.message); return }
     onClose?.()

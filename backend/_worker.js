@@ -5077,6 +5077,80 @@ export default {
         }
       }
 
+
+      // 60. DELETE|PATCH /api/posts/:id — delete or update own personal post
+      {
+        const m = path.match(/^\/api\/posts\/(\d{1,18})$/);
+        if (m && (request.method === "DELETE" || request.method === "PATCH")) {
+          const me = await getSessionUser(request, env, url);
+          if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+          try {
+            const postId = m[1];
+            if (request.method === "DELETE") {
+              const q = await queryDatabase(`UPDATE user_posts SET is_active = false, deleted_at = NOW() WHERE id = $1::bigint AND user_id = $2::uuid RETURNING id`, [postId, me.id]);
+              if (!q.rows.length) return new Response(JSON.stringify({ success: false, error: "NOT_FOUND_OR_NOT_OWNER" }), { status: 404, headers: cors });
+              return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+            }
+            const b = await request.json().catch(() => ({}));
+            const sets = []; const params = [me.id, postId];
+            if ("content" in b) { params.push(b.content); sets.push(`content = ${params.length}`); }
+            if ("audience" in b) { params.push(b.audience); sets.push(`audience = ${params.length}`); }
+            if (!sets.length) return new Response(JSON.stringify({ success: false, error: "NO_FIELDS" }), { status: 400, headers: cors });
+            const q = await queryDatabase(`UPDATE user_posts SET ${sets.join(", ")} WHERE id = $2::bigint AND user_id = $1::uuid RETURNING id`, params);
+            if (!q.rows.length) return new Response(JSON.stringify({ success: false, error: "NOT_FOUND_OR_NOT_OWNER" }), { status: 404, headers: cors });
+            return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+          } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+        }
+      }
+
+      // 61. POST /api/post-saves
+      if (path === "/api/post-saves" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const postId = String(b.post_id || "");
+          const postType = String(b.post_type || "");
+          if (!postId || !postType || !["save", "unsave"].includes(action)) return new Response(JSON.stringify({ success: false, error: "BAD_REQUEST" }), { status: 400, headers: cors });
+          if (action === "save") {
+            await queryDatabase(`INSERT INTO post_saves (post_id, post_type, user_id) VALUES ($1::bigint, $2, $3::uuid) ON CONFLICT DO NOTHING`, [postId, postType, me.id]);
+          } else {
+            await queryDatabase(`DELETE FROM post_saves WHERE post_id = $1::bigint AND post_type = $2 AND user_id = $3::uuid`, [postId, postType, me.id]);
+          }
+          return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // 62. POST /api/post-hides
+      if (path === "/api/post-hides" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const b = await request.json().catch(() => ({}));
+          const postId = String(b.post_id || "");
+          const postType = String(b.post_type || "");
+          if (!postId || !postType) return new Response(JSON.stringify({ success: false, error: "BAD_REQUEST" }), { status: 400, headers: cors });
+          await queryDatabase(`INSERT INTO post_hides (post_id, post_type, user_id) VALUES ($1::bigint, $2, $3::uuid) ON CONFLICT DO NOTHING`, [postId, postType, me.id]);
+          return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // 63. POST /api/post-reports
+      if (path === "/api/post-reports" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const b = await request.json().catch(() => ({}));
+          const postId = String(b.post_id || "");
+          const postType = String(b.post_type || "");
+          const reason = String(b.reason || "").slice(0, 500);
+          if (!postId || !postType || !reason) return new Response(JSON.stringify({ success: false, error: "BAD_REQUEST" }), { status: 400, headers: cors });
+          await queryDatabase(`INSERT INTO post_reports (post_id, post_type, reporter_id, reason) VALUES ($1::bigint, $2, $3::uuid, $4)`, [postId, postType, me.id, reason]);
+          return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
       return new Response(JSON.stringify({ success: true, message: "Nakubonye API Gateway is Live" }), { headers: { ...cors, "Content-Type": "application/json" } });
     } catch (err) {
       return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: { ...cors, "Content-Type": "application/json" } });
