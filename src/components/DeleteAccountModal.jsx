@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { X, AlertTriangle } from 'lucide-react'
-import { supabase } from '../lib/supabase'
+import { API_BASE_URL } from '../lib/api'
 import { useAuth } from '../lib/auth'
 
 export default function DeleteAccountModal({ open, onClose, onDeleted }) {
-  const { session } = useAuth()
+  const { session, signOut } = useAuth()
   const [confirmText, setConfirmText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -14,25 +14,41 @@ export default function DeleteAccountModal({ open, onClose, onDeleted }) {
   const ready = confirmText.trim().toUpperCase() === 'DELETE'
 
   async function confirm() {
-    if (!ready || !session?.user?.id) return
+    if (!ready || !session?.access_token) return
     setBusy(true); setError('')
 
-    // Release FCM token BEFORE deleting the auth user (auth.uid() must be valid)
+    const ERRORS = {
+      OWNS_COMMUNITIES: 'You own one or more communities. Hand over ownership before deleting your account.',
+      CONFIRM_REQUIRED: 'Type DELETE to confirm.',
+      UNAUTHENTICATED: 'Your session expired. Sign in again, then retry.',
+      DELETE_FAILED: 'Could not delete your account. Please try again.',
+    }
+
+    // The worker removes device tokens, profile and login in one atomic step.
+    let res
     try {
-      const { detachDeviceToken } = await import('../lib/deviceToken.js')
-      await detachDeviceToken()
-    } catch (e) { console.warn('detach failed', e) }
-
-    const { error: err } = await supabase.rpc('delete_my_account')
-
-    if (err) {
+      res = await fetch(`${API_BASE_URL}/api/account/delete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }).then(r => r.json())
+    } catch {
       setBusy(false)
-      setError(err.message)
+      setError('Network error. Check your connection and try again.')
       return
     }
 
-    // Clear local session and hand back to the parent for redirect
-    await supabase.auth.signOut()
+    if (!res?.success) {
+      setBusy(false)
+      setError(ERRORS[res?.error] || ERRORS.DELETE_FAILED)
+      return
+    }
+
+    // Account is gone server-side. Clear the local session and hand back for redirect.
+    try { await signOut() } catch {}
     setBusy(false)
     onDeleted?.()
   }
@@ -57,8 +73,8 @@ export default function DeleteAccountModal({ open, onClose, onDeleted }) {
           Delete your account?
         </h3>
         <p className="text-muted text-[13.5px] text-center mb-5 px-3 leading-relaxed">
-          This is permanent. Your profile, photos, matches, messages, and coin balance
-          will be deleted. <strong className="text-cream">This cannot be undone.</strong>
+          This is permanent. Your profile, photos, communities you joined, and coin balance
+          will be deleted. Messages you sent stay in chats, shown as &ldquo;Nakubonye user&rdquo;. <strong className="text-cream">This cannot be undone.</strong>
         </p>
 
         <div className="rounded-2xl bg-red-500/8 border border-red-500/25 p-3.5 mb-5 text-[12.5px] text-red-300 leading-relaxed">
