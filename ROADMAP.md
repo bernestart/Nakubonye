@@ -272,3 +272,73 @@ P1.5, P1.6 independent, mostly done.
 3. Continue from the first ⏳ row in "Next phases".
 4. Never assume a file is clean. Re-grep before patching.
 <!-- T3.5-STATUS-END -->
+
+<!-- T3.5-STATUS-START -->
+## 🚧 T3.5 — SUPABASE PURGE STATUS (auto-generated, do not hand-edit)
+
+**Last updated:** 2026-12-01
+**Purpose:** Handoff context for any AI or engineer continuing the migration. Read this BEFORE making changes.
+
+### Current state
+
+| Metric | Start T3.5 | Now |
+|---|---|---|
+| Supabase calls in `src/` | 635 | **474** |
+| Worker routes in `backend/_worker.js` | 37 | **117** |
+| Files fully clean (0 supabase calls) | 4 | ~25 |
+| Batches shipped | 0 | ~30 (01a → 03b8c) |
+| Reverts needed | 0 | 0 |
+
+### Batches shipped
+
+- **Settings** — 01a, 01b (NotificationSettings, PrivacySettings, MutedWords, MutedUsers, BlockedList, MessagingSettings, BlockConfirm, usePresence)
+- **Profiles** — 01c–01i (ProfileConnections, ProfileMenuSheet, Preview, ProfileEditSheet, dataExport, MutedUsers straggler)
+- **Admin** — 01j, 01k (22 RPCs → /api/admin/rpc proxy; app_config + soft-delete)
+- **Auth** — 02, 02b (notifSync, deviceToken, AppHeader, device_tokens endpoints)
+- **Communities** — 03a1, 03a2, 03a2b, 03a2c, 03b7, 03b8a/b/c (members, bans, roles, join-requests, CommunityFeed, mentions, timer, reactions)
+- **Groups** — 03b1–03b5 (GroupChat timer/media, GroupMembers kick/role, AddGroupMembers, JoinGroup, poll)
+- **Circles** — 03b6 (Circles, CircleDetail, InnerCircle — 477 lines migrated)
+- **Account** — 48. `/api/account/delete` — Meta-style purge (messages survive via `sender_id -> NULL`)
+- **Auth live** — `c70063a` Brevo OTP (not Resend), auto sign-in after verify, single-OTP-per-signup
+- **Cleanup** — 184-line ResetPassword.jsx deleted (`9210097`), boot fix (`5187b69`)
+
+### Batches remaining (queue, in priority order)
+
+| # | Scope | Top files | Calls | Status |
+|---|---|---|---|---|
+| **04** | Post comments/reactions | ReelComments (17), PostCommentsSheet (15), PostActionsSheet (10), PostDetail (10) | **~52** | ⏳ **next** |
+| **05** | Chat-adjacent | ChatInfo (22), ArchivedMessages (9), ForwardPicker (8), Saved (9) | **~48** | ⏳ queued |
+| **06** | Marketplace + Events | EventDetail (11), ListingDetail (10), Services (9) | **~30** | ⏳ queued |
+| **07** | Profile stragglers | EditProfile (15), Onboarding (11), MutualConnections (10) | **~36** | ⏳ EditProfile deferred (storage migration) |
+| **08** | Long tail | ~84 files with 1–8 calls each | ~298 | ⏳ after 04–07 |
+
+### Auth decision (LOCKED)
+
+- **Primary:** **Passkeys (WebAuthn)** — free forever, scales to billions
+- **Fallback:** **✅ Brevo** — already implemented (`c70063a`), 300/day free, no custom domain
+- **Scale flip:** Buy `nakubonye.com` (~$10/yr) → swap to Resend/SES → keep Brevo path as backup
+- **Rejected:** Resend-without-domain, Phone/SMS
+
+### Workflow conventions (do not violate)
+
+1. **Every patch uses `fetch()`** — `src/lib/authFetch.js` monkey-patches `window.fetch` to inject Bearer token for `API_BASE_URL` calls.
+2. **Never run `npm run build` locally** — GH Actions builds APK on push. Flow: dry-run → apply → `npx vite build` (compile check) → commit → push.
+3. **Anchor-based patches only** — dry-run first. Abort on any `❌ anchor not found` or `❌ anchor ambiguous`. Never partially apply a file.
+4. **Endpoint insertion** — before the final `"Live"` tail in `_worker.js`.
+5. **Endpoint numbering** — sequential in comments (currently at #59+).
+6. **URL pattern** — `fetch(\`${API_BASE_URL}/api/...\`)`. Never hardcode `nakubonye.bernestart.workers.dev`.
+7. **Never ask for `.env` contents** — use `import.meta.env.VITE_*` on frontend, `env.*` on Worker.
+8. **One batch = one commit + push**.
+9. **Audit before patch** — when anchors may drift (multiline blocks), always re-audit with `sed -n 'a,bp' file` before writing the patch.
+10. **Full handoff audit** — `node audit-for-handoff.cjs` produces the canonical state. If you're a new AI, run this first.
+
+### If you are a new AI picking this up
+
+1. **Read this whole block first.**
+2. Run `node audit-for-handoff.cjs` — the output tells you: current supabase count, drift vs 474 baseline, top files, all 117 worker routes, git state, and next-step suggestions.
+3. **If drift < 0** — batches killed more calls since this block was written. **Update the baseline** at the top of this block.
+4. **If drift > 0** — supabase calls were added. Audit before continuing.
+5. **Continue from the next batch in the queue** (currently 04 — post comments/reactions).
+6. **Never assume anchors** — `sed -n 'L1,L2p' file | cat -A` shows real whitespace. Backtick-in-template-literal bugs have bitten us twice.
+
+<!-- T3.5-STATUS-END -->
