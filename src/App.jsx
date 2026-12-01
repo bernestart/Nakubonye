@@ -23,7 +23,6 @@ import BrandGlow from './components/BrandGlow'
 const Welcome = lazy(() => import('./screens/Welcome'));
 const SignUp = lazy(() => import('./screens/SignUp'));
 const SignIn = lazy(() => import('./screens/SignIn'));
-const ResetPassword = lazy(() => import('./screens/ResetPassword'));
 const Onboarding = lazy(() => import('./screens/Onboarding'));
 const OnboardingSuggestions = lazy(() => import('./screens/OnboardingSuggestions'));
 const Discover = lazy(() => import('./screens/Discover'));
@@ -242,7 +241,6 @@ export default function App() {
         <Route path="/" element={<PublicOnly><Welcome /></PublicOnly>} />
         <Route path="/signup" element={<PublicOnly><SignUp /></PublicOnly>} />
         <Route path="/signin" element={<PublicOnly><SignIn /></PublicOnly>} />
-        <Route path="/reset-password" element={<ResetPassword />} />
         <Route path="/onboarding" element={<Guard><Onboarding /></Guard>} />
         <Route path="/onboarding/suggestions" element={<Guard><OnboardingSuggestions /></Guard>} />
         <Route path="/feed" element={<Guard><Feed /></Guard>} />
