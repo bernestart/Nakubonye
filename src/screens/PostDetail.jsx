@@ -107,10 +107,13 @@ export default function PostDetail() {
         setPost(row)
 
         const authorId = row.author_id || row.user_id
-        const [profRes, photoRes] = await Promise.all([
-          supabase.from("profiles").select("id, display_name, username, is_verified").eq("id", authorId).maybeSingle(),
-          supabase.from("profile_photos").select("storage_path").eq("user_id", authorId).order("is_primary", { ascending: false }).limit(1).maybeSingle(),
-        ])
+        const bulkRes = await fetch(`${API_BASE_URL}/api/profiles-photos/bulk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: [authorId] })
+        }).then(r => r.json()).catch(() => ({ success: false }))
+        const profRes = { data: bulkRes.success ? ((bulkRes.data?.profiles || [])[0] || null) : null }
+        const photoRes = { data: bulkRes.success ? ((bulkRes.data?.photos || [])[0] || null) : null }
         if (cancelled) return
         setAuthor(profRes.data || null)
         setAuthorPhoto(photoRes.data?.storage_path ? publicPhotoUrl(photoRes.data.storage_path) : "")
@@ -125,11 +128,16 @@ export default function PostDetail() {
 
         const likeTable  = source === "personal" ? "user_post_likes" : "community_post_reactions"
         const cmtTable   = source === "personal" ? "user_post_comments" : "community_post_comments"
-        const [{ data: myLike }, { count: likeCnt }, { count: cmtCnt }] = await Promise.all([
-          myId ? supabase.from(likeTable).select("post_id, reaction").eq("post_id", id).eq("user_id", myId).maybeSingle() : Promise.resolve({ data: null }),
-          supabase.from(likeTable).select("post_id", { count: "exact", head: true }).eq("post_id", id),
-          supabase.from(cmtTable).select("id", { count: "exact", head: true }).eq("post_id", id),
-        ])
+        const statsRes = await fetch(`${API_BASE_URL}/api/post-stats/bulk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: source, ids: [id] })
+        }).then(r => r.json()).catch(() => ({ success: false }))
+        const reactionsArr = statsRes.success ? (statsRes.data?.reactions || []) : []
+        const commentsArr  = statsRes.success ? (statsRes.data?.comments || []) : []
+        const myLike = myId ? (reactionsArr.find(r => String(r.user_id) === String(myId)) || null) : null
+        const likeCnt = reactionsArr.length
+        const cmtCnt = commentsArr.length
         if (cancelled) return
         setLiked(!!myLike)
         if (myLike?.reaction) setMyEmoji(myLike.reaction)
@@ -146,7 +154,6 @@ export default function PostDetail() {
   async function toggleLike(emoji = null) {
     if (!myId || busy || !post) return
     tap("light"); setBusy(true)
-    const likeTable = source === "personal" ? "user_post_likes" : "community_post_reactions"
 
     // Changing reaction on an already-liked post
     if (emoji && liked && emoji !== myEmoji) {
