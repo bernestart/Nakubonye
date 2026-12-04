@@ -47,3 +47,4 @@ android/capacitor-cordova-android-plugins/
 *.bak
 *.tmp
 .tmpcheck/
+backend/.chk.mjs
