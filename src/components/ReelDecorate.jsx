@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { supabase } from "../lib/supabase"
+import { useAuth } from "../lib/auth"
 import { ChevronLeft, ChevronRight, Music, Type, Sparkles, Smile, Download } from "lucide-react"
 import { saveReelDraft } from "../lib/draftStore"
 
@@ -34,6 +35,7 @@ const FONTS_BY_ID = {
 }
 
 export default function ReelDecorate({ clips, onBack, onNext, initialOverlays }) {
+  const { user } = useAuth()
   const videoRef = useRef(null)
   const [clipIdx, setClipIdx] = useState(0)
   const [textOverlays, setTextOverlays] = useState(initialOverlays || [])
@@ -128,8 +130,7 @@ export default function ReelDecorate({ clips, onBack, onNext, initialOverlays })
 
       // Mirror into universal drafts table (for Drafts screen)
       try {
-        const { data: authData } = await supabase.auth.getUser()
-        const uid = authData?.user?.id
+        const uid = user?.id
         if (uid) {
           const { data: existing } = await supabase
             .from("drafts")

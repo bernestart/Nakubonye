@@ -121,7 +121,34 @@ export function getAuth(env) {
       }
     },
     emailAndPassword: { enabled: true, requireEmailVerification: true },
-    emailVerification: { autoSignInAfterVerification: true },
+    user: {
+      changeEmail: { enabled: true }
+    },
+    emailVerification: {
+      autoSignInAfterVerification: true,
+      sendOnSignUp: false,
+      sendOnSignIn: false,
+      async sendVerificationEmail({ user, url }) {
+        if (!env.BREVO_API_KEY || !env.BREVO_SENDER_EMAIL) {
+          console.error("[email-verification] BREVO_API_KEY or BREVO_SENDER_EMAIL not set");
+          throw new Error("Email service is not configured");
+        }
+        const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+          method: "POST",
+          headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json", "accept": "application/json" },
+          body: JSON.stringify({
+            sender: { name: "Nakubonye", email: env.BREVO_SENDER_EMAIL },
+            to: [{ email: user.email }],
+            subject: "Confirm your new Nakubonye email",
+            textContent: "Confirm your new Nakubonye email address by opening this link:\n\n" + url + "\n\nIf you did not request this change, ignore this email. Your current email stays active.\n\nNakubonye"
+          })
+        });
+        if (!r.ok) {
+          console.error("[email-verification] Brevo error " + r.status + ": " + (await r.text()).slice(0, 200));
+          throw new Error("Could not send verification email");
+        }
+      }
+    },
     plugins: [
       bearer(),
       emailOTP({

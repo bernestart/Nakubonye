@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Smartphone, Monitor, ArrowLeft, Key, Mail, Check, Eye, EyeOff, AlertCircle, Trash2, ChevronRight } from 'lucide-react'
-import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/auth'
+import { API_BASE_URL } from '../lib/api'
 import { tap } from '../lib/haptic'
 import BrandGlow from '../components/BrandGlow'
 import DeleteAccountModal from '../components/DeleteAccountModal'
@@ -22,7 +22,6 @@ export default function AccountSecurity() {
 
   // Email section
   const [newEmail, setNewEmail] = useState('')
-  const [emailPw, setEmailPw] = useState('')
   const [emailBusy, setEmailBusy] = useState(false)
   const [emailErr, setEmailErr] = useState('')
   const [emailOk, setEmailOk] = useState(false)
@@ -32,21 +31,38 @@ export default function AccountSecurity() {
   const [signOutMsg, setSignOutMsg] = useState("")
   const [loginLoading, setLoginLoading] = useState(true)
 
+  async function authRequest(path, options = {}) {
+    const headers = { ...(options.headers || {}) }
+    if (options.body !== undefined && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json"
+    }
+    const res = await fetch(API_BASE_URL + path, { ...options, headers })
+    const text = await res.text()
+    let json = null
+    try { json = text ? JSON.parse(text) : null } catch {}
+    if (!res.ok) {
+      const msg =
+        (json && (json.message || json.error || json.code)) ||
+        (res.status === 401 ? "Session expired. Please log in again." : "Request failed")
+      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg))
+    }
+    return json || {}
+  }
+
   useEffect(() => {
-    const uid = session?.user?.id
-    if (!uid) return
+    if (!session?.user?.id) return
     let cancelled = false
     ;(async () => {
       try {
-        const { data } = await supabase
-          .from("login_events")
-          .select("id, user_agent, device_hint, method, created_at")
-          .eq("user_id", uid)
-          .order("created_at", { ascending: false })
-          .limit(8)
-        if (!cancelled) setLoginEvents(data || [])
-      } catch (e) { console.warn("login events load failed", e) }
-      finally { if (!cancelled) setLoginLoading(false) }
+        const json = await authRequest("/api/auth/list-sessions", { method: "GET" })
+        const rows = Array.isArray(json) ? json : (json?.sessions || json?.data || [])
+        if (!cancelled) setLoginEvents(rows.slice(0, 8))
+      } catch (e) {
+        console.warn("sessions load failed", e)
+        if (!cancelled) setLoginEvents([])
+      } finally {
+        if (!cancelled) setLoginLoading(false)
+      }
     })()
     return () => { cancelled = true }
   }, [session?.user?.id])
@@ -56,25 +72,14 @@ export default function AccountSecurity() {
     if (!confirm("Sign out of all other devices? You'll stay signed in here.")) return
     setSignOutOthersBusy(true); setSignOutMsg(""); tap("light")
     try {
-      const { error } = await supabase.auth.signOut({ scope: "others" })
-      if (error) {
-        setSignOutMsg(error.message)
-      } else {
-        // Mark all other sessions as inactive
-        const uid = session?.user?.id
-        const sid = session?.access_token ? String(session.access_token).slice(-20) : null
-        if (uid) {
-          await supabase.from("login_events")
-            .update({ is_active: false })
-            .eq("user_id", uid)
-            .neq("session_id", sid || "")
-        }
-        setSignOutMsg("Signed out of all other devices")
-      }
+      await authRequest("/api/auth/revoke-other-sessions", { method: "POST" })
+      setSignOutMsg("Signed out of all other devices")
+      setLoginEvents((items) => items.slice(0, 1))
     } catch (e) {
       setSignOutMsg(e.message || String(e))
+    } finally {
+      setSignOutOthersBusy(false)
     }
-    setSignOutOthersBusy(false)
   }
 
 
@@ -84,21 +89,23 @@ export default function AccountSecurity() {
     if (newPw.length < 6) { setPwErr('New password must be at least 6 characters'); return }
     if (newPw !== confirmPw) { setPwErr('Passwords do not match'); return }
     if (!session?.user?.email) { setPwErr('Session expired. Please log in again.'); return }
-
     setPwBusy(true); tap('light')
-
-    const { error: signInErr } = await supabase.auth.signInWithPassword({
-      email: session.user.email,
-      password: currentPw,
-    })
-    if (signInErr) { setPwBusy(false); setPwErr('Current password is incorrect'); return }
-
-    const { error: updErr } = await supabase.auth.updateUser({ password: newPw })
-    setPwBusy(false)
-    if (updErr) { setPwErr(updErr.message); return }
-
-    setPwOk(true); setCurrentPw(''); setNewPw(''); setConfirmPw('')
-    setTimeout(() => setPwOk(false), 3000)
+    try {
+      await authRequest("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          currentPassword: currentPw,
+          newPassword: newPw,
+          revokeOtherSessions: false
+        })
+      })
+      setPwOk(true); setCurrentPw(''); setNewPw(''); setConfirmPw('')
+      setTimeout(() => setPwOk(false), 3000)
+    } catch (e) {
+      setPwErr(e.message || String(e))
+    } finally {
+      setPwBusy(false)
+    }
   }
 
   async function changeEmail() {
@@ -106,25 +113,22 @@ export default function AccountSecurity() {
     const em = newEmail.trim().toLowerCase()
     if (!em.includes('@')) { setEmailErr('Enter a valid email'); return }
     if (em === (session?.user?.email || '').toLowerCase()) { setEmailErr('That is already your email'); return }
-    if (!emailPw) { setEmailErr('Enter your password to confirm'); return }
     if (!session?.user?.email) { setEmailErr('Session expired. Please log in again.'); return }
-
     setEmailBusy(true); tap('light')
-
-    const { error: signInErr } = await supabase.auth.signInWithPassword({
-      email: session.user.email,
-      password: emailPw,
-    })
-    if (signInErr) { setEmailBusy(false); setEmailErr('Password is incorrect'); return }
-
-    const { error: updErr } = await supabase.auth.updateUser(
-      { email: em },
-      { emailRedirectTo: window.location.origin + '/settings/security' }
-    )
-    setEmailBusy(false)
-    if (updErr) { setEmailErr(updErr.message); return }
-
-    setEmailOk(true); setNewEmail(''); setEmailPw('')
+    try {
+      await authRequest("/api/auth/change-email", {
+        method: "POST",
+        body: JSON.stringify({
+          newEmail: em,
+          callbackURL: window.location.origin + "/settings/security"
+        })
+      })
+      setEmailOk(true); setNewEmail('')
+    } catch (e) {
+      setEmailErr(e.message || String(e))
+    } finally {
+      setEmailBusy(false)
+    }
   }
 
   return (
@@ -252,18 +256,6 @@ export default function AccountSecurity() {
                 className="w-full bg-elevated border border-white/10 rounded-xl px-4 py-3 text-cream text-[14px] placeholder:text-subtle focus:outline-none focus:border-purple-500 disabled:opacity-50"
               />
             </div>
-            <div>
-              <label className="block text-muted text-[12px] font-semibold mb-1.5">Confirm with your password</label>
-              <input
-                type="password"
-                value={emailPw}
-                onChange={(e) => setEmailPw(e.target.value)}
-                placeholder="Your current password"
-                autoComplete="current-password"
-                disabled={emailBusy}
-                className="w-full bg-elevated border border-white/10 rounded-xl px-4 py-3 text-cream text-[14px] placeholder:text-subtle focus:outline-none focus:border-purple-500 disabled:opacity-50"
-              />
-            </div>
 
             {emailErr && (
               <div className="flex items-start gap-2 text-danger text-[12.5px] bg-danger/10 border border-danger/30 rounded-2xl px-3 py-2.5">
@@ -308,10 +300,10 @@ export default function AccountSecurity() {
           ) : (
             <div className="flex flex-col">
               {loginEvents.map((e, i) => {
-                const isMobile = /Android|iPhone|iPad|Mobi/i.test(e.user_agent || "")
+                const isMobile = /Android|iPhone|iPad|Mobi/i.test(e.userAgent || "")
                 const Icon = isMobile ? Smartphone : Monitor
                 const label = (() => {
-                  const ua = e.user_agent || ""
+                  const ua = e.userAgent || ""
                   if (/Android/i.test(ua)) return "Android device"
                   if (/iPhone|iPad/i.test(ua)) return "iOS device"
                   if (/Chrome/i.test(ua)) return "Chrome browser"
@@ -320,7 +312,7 @@ export default function AccountSecurity() {
                   return "Unknown device"
                 })()
                 const when = (() => {
-                  const d = new Date(e.created_at)
+                  const d = new Date(e.createdAt)
                   const diff = Date.now() - d.getTime()
                   const mins = Math.floor(diff / 60000)
                   if (mins < 1) return "Just now"
