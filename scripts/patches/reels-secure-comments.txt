@@ -1,0 +1,148 @@
+      // 33. PHASE T3: Reel Comments Actions
+      if (path === "/api/reels/comments/action" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        try {
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const commentId = String(b.id || "");
+          const reelId = String(b.reelId || "");
+
+          if (!new Set(["insert", "delete", "soft_delete", "pin", "unpin"]).has(action)) {
+            return out(400, { success: false, error: "INVALID_ACTION" });
+          }
+
+          if (action === "insert") {
+            if (!/^[1-9][0-9]{0,18}$/.test(reelId)) {
+              return out(400, { success: false, error: "INVALID_REEL_ID" });
+            }
+
+            const content = typeof b.content === "string" ? b.content.trim() : "";
+            if (!content || content.length > 2000) {
+              return out(400, { success: false, error: "INVALID_CONTENT" });
+            }
+
+            const visible = await queryDatabase(`
+              SELECT r.user_id
+              FROM reels r
+              LEFT JOIN user_settings us ON us.user_id = r.user_id
+              WHERE r.id = $1::bigint
+                AND r.is_active = true
+                AND COALESCE(r.allow_comments, true) = true
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM blocks bl
+                  WHERE (bl.blocker_id = $2::uuid AND bl.blocked_id = r.user_id)
+                     OR (bl.blocker_id = r.user_id AND bl.blocked_id = $2::uuid)
+                )
+                AND (
+                  r.user_id = $2::uuid
+                  OR (
+                    (
+                      COALESCE(r.audience, 'public') = 'public'
+                      OR (
+                        r.audience = 'matches'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM matches m
+                          WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                             OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                        )
+                      )
+                    )
+                    AND (
+                      COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                      OR (
+                        us.who_can_see_reels = 'matches'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM matches m
+                          WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                             OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                        )
+                      )
+                      OR (
+                        us.who_can_see_reels IN ('following', 'followers')
+                        AND EXISTS (
+                          SELECT 1
+                          FROM follows f
+                          WHERE f.follower_id = r.user_id
+                            AND f.following_id = $2::uuid
+                        )
+                      )
+                    )
+                  )
+                )
+              LIMIT 1
+            `, [reelId, me.id]);
+
+            if (!visible.rows.length) {
+              return out(404, { success: false, error: "REEL_NOT_FOUND" });
+            }
+
+            const inserted = await queryDatabase(
+              `INSERT INTO reel_comments (reel_id, user_id, content)
+               VALUES ($1::bigint, $2::uuid, $3)
+               RETURNING id, reel_id, user_id, content, created_at`,
+              [reelId, me.id, content]
+            );
+            return out(200, { success: true, data: inserted.rows[0] || null });
+          }
+
+          if (!/^[1-9][0-9]{0,18}$/.test(commentId)) {
+            return out(400, { success: false, error: "INVALID_COMMENT_ID" });
+          }
+
+          if (action === "delete") {
+            const deleted = await queryDatabase(
+              `DELETE FROM reel_comments
+               WHERE id = $1::bigint AND user_id = $2::uuid
+               RETURNING id`,
+              [commentId, me.id]
+            );
+            if (!deleted.rows.length) {
+              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            }
+          } else if (action === "soft_delete") {
+            // Reel owner may moderate comments on their reel.
+            const changed = await queryDatabase(
+              `UPDATE reel_comments rc
+               SET deleted_at = NOW(), content = ''
+               WHERE rc.id = $1::bigint
+                 AND EXISTS (
+                   SELECT 1 FROM reels r
+                   WHERE r.id = rc.reel_id AND r.user_id = $2::uuid
+                 )
+               RETURNING rc.id`,
+              [commentId, me.id]
+            );
+            if (!changed.rows.length) {
+              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            }
+          } else if (action === "pin" || action === "unpin") {
+            const changed = await queryDatabase(
+              `UPDATE reel_comments rc
+               SET pinned_at = CASE WHEN $3::boolean THEN NOW() ELSE NULL END
+               WHERE rc.id = $1::bigint
+                 AND EXISTS (
+                   SELECT 1 FROM reels r
+                   WHERE r.id = rc.reel_id AND r.user_id = $2::uuid
+                 )
+               RETURNING rc.id`,
+              [commentId, me.id, action === "pin"]
+            );
+            if (!changed.rows.length) {
+              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            }
+          }
+
+          return out(200, { success: true });
+        } catch (err) {
+          console.error("[reels/comments/action] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REEL_COMMENT_ACTION_FAILED" });
+        }
+      }
+

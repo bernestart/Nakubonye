@@ -3398,59 +3398,278 @@ export default {
       
       // 30. PHASE T3: Reels Actions
       if (path === "/api/reels/action" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
         try {
-          const { action, reelId, userId, targetUserId } = await request.json();
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const reelId = String(b.reelId || "");
 
-          if (action === 'view') await queryDatabase(`INSERT INTO reel_views (reel_id, user_id) VALUES ($1, $2)`, [reelId, userId]);
-          else if (action === 'save') await queryDatabase(`INSERT INTO reel_saves (reel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [reelId, userId]);
-          else if (action === 'unsave') await queryDatabase(`DELETE FROM reel_saves WHERE reel_id = $1 AND user_id = $2`, [reelId, userId]);
-          else if (action === 'like') await queryDatabase(`INSERT INTO reel_likes (reel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [reelId, userId]);
-          else if (action === 'unlike') await queryDatabase(`DELETE FROM reel_likes WHERE reel_id = $1 AND user_id = $2`, [reelId, userId]);
-          else if (action === 'like_user') await queryDatabase(`UPDATE profiles SET likes_count = COALESCE(likes_count, 0) + 1 WHERE id = $1`, [targetUserId]);
-          else if (action === 'notify') await queryDatabase(`INSERT INTO notifications (user_id, actor_id, type, reel_id) VALUES ($1, $2, $3, $4)`, [targetUserId, userId, 'reel_like', reelId]);
+          // Kept temporarily so older clients do not fail while rollout completes.
+          // These actions no longer mutate data; like handles its own notification.
+          if (action === "notify" || action === "like_user") {
+            return out(200, { success: true, deprecated: true });
+          }
 
-          return new Response(JSON.stringify({ success: true }), { headers: cors });
+          const allowed = new Set(["view", "save", "unsave", "like", "unlike"]);
+          if (!allowed.has(action)) {
+            return out(400, { success: false, error: "INVALID_ACTION" });
+          }
+          if (!/^[1-9][0-9]{0,18}$/.test(reelId)) {
+            return out(400, { success: false, error: "INVALID_REEL_ID" });
+          }
+
+          // A caller may only interact with a reel they are allowed to see.
+          const visible = await queryDatabase(`
+            SELECT r.user_id
+            FROM reels r
+            LEFT JOIN user_settings us ON us.user_id = r.user_id
+            WHERE r.id = $1::bigint
+              AND r.is_active = true
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id)
+                   OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)
+              )
+              AND (
+                r.user_id = $2::uuid
+                OR (
+                  (
+                    COALESCE(r.audience, 'public') = 'public'
+                    OR (
+                      r.audience = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                  )
+                  AND (
+                    COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                    OR (
+                      us.who_can_see_reels = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels IN ('following', 'followers')
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = r.user_id
+                          AND f.following_id = $2::uuid
+                      )
+                    )
+                  )
+                )
+              )
+            LIMIT 1
+          `, [reelId, me.id]);
+
+          if (!visible.rows.length) {
+            return out(404, { success: false, error: "REEL_NOT_FOUND" });
+          }
+
+          const ownerId = String(visible.rows[0].user_id);
+
+          if (action === "view") {
+            await queryDatabase(
+              `INSERT INTO reel_views (reel_id, user_id) VALUES ($1::bigint, $2::uuid)`,
+              [reelId, me.id]
+            );
+          } else if (action === "save") {
+            await queryDatabase(
+              `INSERT INTO reel_saves (reel_id, user_id)
+               VALUES ($1::bigint, $2::uuid)
+               ON CONFLICT (reel_id, user_id) DO NOTHING`,
+              [reelId, me.id]
+            );
+          } else if (action === "unsave") {
+            await queryDatabase(
+              `DELETE FROM reel_saves
+               WHERE reel_id = $1::bigint AND user_id = $2::uuid`,
+              [reelId, me.id]
+            );
+          } else if (action === "like") {
+            const inserted = await queryDatabase(
+              `INSERT INTO reel_likes (reel_id, user_id)
+               VALUES ($1::bigint, $2::uuid)
+               ON CONFLICT (reel_id, user_id) DO NOTHING
+               RETURNING reel_id`,
+              [reelId, me.id]
+            );
+
+            // Notify once, only when this request created the like.
+            if (inserted.rows.length && ownerId !== String(me.id)) {
+              await queryDatabase(
+                `INSERT INTO notifications
+                   (user_id, actor_id, type, ref_id, ref_type, body)
+                 VALUES
+                   ($1::uuid, $2::uuid, 'reel_like', $3, 'reel', 'liked your reel')`,
+                [ownerId, me.id, reelId]
+              ).catch((e) => {
+                console.warn("[reels/action] notification failed: " + String((e && e.message) || "").slice(0, 120));
+              });
+            }
+          } else if (action === "unlike") {
+            await queryDatabase(
+              `DELETE FROM reel_likes
+               WHERE reel_id = $1::bigint AND user_id = $2::uuid`,
+              [reelId, me.id]
+            );
+          }
+
+          return out(200, { success: true });
         } catch (err) {
-          return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors });
+          console.error("[reels/action] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REEL_ACTION_FAILED" });
         }
       }
 
-      
       // 31. PHASE T3: Reel Detail BFF
       if (path === "/api/reels/detail" && request.method === "GET") {
-        try {
-          const reelId = url.searchParams.get("reelId");
-          const myId = url.searchParams.get("myId");
-          const userId = url.searchParams.get("userId"); // authorId
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
 
-          const [profile, photo, myLike, mySave, likeCount, commentCount, saveCount] = await Promise.all([
-            queryDatabase(`SELECT id, display_name, username, is_verified FROM profiles WHERE id = $1`, [userId]),
-            queryDatabase(`SELECT storage_path FROM profile_photos WHERE user_id = $1 ORDER BY is_primary DESC LIMIT 1`, [userId]),
-            queryDatabase(`SELECT reel_id FROM reel_likes WHERE reel_id = $1 AND user_id = $2`, [reelId, myId]),
-            queryDatabase(`SELECT reel_id FROM reel_saves WHERE reel_id = $1 AND user_id = $2`, [reelId, myId]),
-            queryDatabase(`SELECT COUNT(*)::int as count FROM reel_likes WHERE reel_id = $1`, [reelId]),
-            queryDatabase(`SELECT COUNT(*)::int as count FROM reel_comments WHERE reel_id = $1`, [reelId]),
-            queryDatabase(`SELECT COUNT(*)::int as count FROM reel_saves WHERE reel_id = $1`, [reelId])
+        try {
+          const reelId = String(url.searchParams.get("reelId") || "");
+          if (!/^[1-9][0-9]{0,18}$/.test(reelId)) {
+            return out(400, { success: false, error: "INVALID_REEL_ID" });
+          }
+
+          // Author identity comes from the reel, never from a client userId.
+          const reel = await queryDatabase(`
+            SELECT
+              r.user_id,
+              p.display_name,
+              p.username,
+              p.is_verified,
+              (
+                SELECT pp.storage_path
+                FROM profile_photos pp
+                WHERE pp.user_id = r.user_id
+                ORDER BY pp.is_primary DESC, pp.display_order ASC
+                LIMIT 1
+              ) AS author_photo
+            FROM reels r
+            JOIN profiles p ON p.id = r.user_id
+            LEFT JOIN user_settings us ON us.user_id = r.user_id
+            WHERE r.id = $1::bigint
+              AND r.is_active = true
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id)
+                   OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)
+              )
+              AND (
+                r.user_id = $2::uuid
+                OR (
+                  (
+                    COALESCE(r.audience, 'public') = 'public'
+                    OR (
+                      r.audience = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                  )
+                  AND (
+                    COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                    OR (
+                      us.who_can_see_reels = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels IN ('following', 'followers')
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = r.user_id
+                          AND f.following_id = $2::uuid
+                      )
+                    )
+                  )
+                )
+              )
+            LIMIT 1
+          `, [reelId, me.id]);
+
+          if (!reel.rows.length) {
+            return out(404, { success: false, error: "REEL_NOT_FOUND" });
+          }
+
+          const row = reel.rows[0];
+          const [myLike, mySave, likeCount, commentCount, saveCount] = await Promise.all([
+            queryDatabase(
+              `SELECT 1 FROM reel_likes
+               WHERE reel_id = $1::bigint AND user_id = $2::uuid`,
+              [reelId, me.id]
+            ),
+            queryDatabase(
+              `SELECT 1 FROM reel_saves
+               WHERE reel_id = $1::bigint AND user_id = $2::uuid`,
+              [reelId, me.id]
+            ),
+            queryDatabase(
+              `SELECT COUNT(*)::int AS count FROM reel_likes WHERE reel_id = $1::bigint`,
+              [reelId]
+            ),
+            queryDatabase(
+              `SELECT COUNT(*)::int AS count
+               FROM reel_comments
+               WHERE reel_id = $1::bigint AND deleted_at IS NULL`,
+              [reelId]
+            ),
+            queryDatabase(
+              `SELECT COUNT(*)::int AS count FROM reel_saves WHERE reel_id = $1::bigint`,
+              [reelId]
+            ),
           ]);
 
-          return new Response(JSON.stringify({ 
-            success: true, 
+          return out(200, {
+            success: true,
             data: {
-              author: profile.rows[0] || null,
-              authorPhoto: photo.rows[0]?.storage_path || null,
+              author: {
+                id: row.user_id,
+                display_name: row.display_name,
+                username: row.username,
+                is_verified: row.is_verified,
+              },
+              authorPhoto: row.author_photo || null,
               isLiked: myLike.rows.length > 0,
               isSaved: mySave.rows.length > 0,
               likeCount: likeCount.rows[0]?.count || 0,
               commentCount: commentCount.rows[0]?.count || 0,
-              saveCount: saveCount.rows[0]?.count || 0
-            }
-          }), { headers: { ...cors, "Content-Type": "application/json" } });
+              saveCount: saveCount.rows[0]?.count || 0,
+            },
+          });
         } catch (err) {
-          return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors });
+          console.error("[reels/detail] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REEL_DETAIL_FAILED" });
         }
       }
 
-      
       // 32. PHASE T3: Post Comments Actions
       if (path === "/api/comments/action" && request.method === "POST") {
         try {
@@ -3466,15 +3685,150 @@ export default {
 
       // 33. PHASE T3: Reel Comments Actions
       if (path === "/api/reels/comments/action" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
         try {
-          const { action, id, reelId, userId, content, emoji, next } = await req.json();
-          if (action === 'insert') await queryDatabase(`INSERT INTO reel_comments (reel_id, user_id, content) VALUES ($1, $2, $3)`, [reelId, userId, content]);
-          else if (action === 'delete') await queryDatabase(`DELETE FROM reel_comments WHERE id = $1 AND user_id = $2`, [id, userId]);
-          else if (action === 'soft_delete') await queryDatabase(`UPDATE reel_comments SET deleted_at = NOW(), content = '' WHERE id = $1`, [id]);
-          else if (action === 'pin') await queryDatabase(`UPDATE reel_comments SET pinned_at = $1 WHERE id = $2`, [next, id]);
-          else if (action === 'unpin') await queryDatabase(`UPDATE reel_comments SET pinned_at = NULL WHERE id = $1`, [id]);
-          return new Response(JSON.stringify({ success: true }), { headers: cors });
-        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const commentId = String(b.id || "");
+          const reelId = String(b.reelId || "");
+
+          if (!new Set(["insert", "delete", "soft_delete", "pin", "unpin"]).has(action)) {
+            return out(400, { success: false, error: "INVALID_ACTION" });
+          }
+
+          if (action === "insert") {
+            if (!/^[1-9][0-9]{0,18}$/.test(reelId)) {
+              return out(400, { success: false, error: "INVALID_REEL_ID" });
+            }
+
+            const content = typeof b.content === "string" ? b.content.trim() : "";
+            if (!content || content.length > 2000) {
+              return out(400, { success: false, error: "INVALID_CONTENT" });
+            }
+
+            const visible = await queryDatabase(`
+              SELECT r.user_id
+              FROM reels r
+              LEFT JOIN user_settings us ON us.user_id = r.user_id
+              WHERE r.id = $1::bigint
+                AND r.is_active = true
+                AND COALESCE(r.allow_comments, true) = true
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM blocks bl
+                  WHERE (bl.blocker_id = $2::uuid AND bl.blocked_id = r.user_id)
+                     OR (bl.blocker_id = r.user_id AND bl.blocked_id = $2::uuid)
+                )
+                AND (
+                  r.user_id = $2::uuid
+                  OR (
+                    (
+                      COALESCE(r.audience, 'public') = 'public'
+                      OR (
+                        r.audience = 'matches'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM matches m
+                          WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                             OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                        )
+                      )
+                    )
+                    AND (
+                      COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                      OR (
+                        us.who_can_see_reels = 'matches'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM matches m
+                          WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                             OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                        )
+                      )
+                      OR (
+                        us.who_can_see_reels IN ('following', 'followers')
+                        AND EXISTS (
+                          SELECT 1
+                          FROM follows f
+                          WHERE f.follower_id = r.user_id
+                            AND f.following_id = $2::uuid
+                        )
+                      )
+                    )
+                  )
+                )
+              LIMIT 1
+            `, [reelId, me.id]);
+
+            if (!visible.rows.length) {
+              return out(404, { success: false, error: "REEL_NOT_FOUND" });
+            }
+
+            const inserted = await queryDatabase(
+              `INSERT INTO reel_comments (reel_id, user_id, content)
+               VALUES ($1::bigint, $2::uuid, $3)
+               RETURNING id, reel_id, user_id, content, created_at`,
+              [reelId, me.id, content]
+            );
+            return out(200, { success: true, data: inserted.rows[0] || null });
+          }
+
+          if (!/^[1-9][0-9]{0,18}$/.test(commentId)) {
+            return out(400, { success: false, error: "INVALID_COMMENT_ID" });
+          }
+
+          if (action === "delete") {
+            const deleted = await queryDatabase(
+              `DELETE FROM reel_comments
+               WHERE id = $1::bigint AND user_id = $2::uuid
+               RETURNING id`,
+              [commentId, me.id]
+            );
+            if (!deleted.rows.length) {
+              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            }
+          } else if (action === "soft_delete") {
+            // Reel owner may moderate comments on their reel.
+            const changed = await queryDatabase(
+              `UPDATE reel_comments rc
+               SET deleted_at = NOW(), content = ''
+               WHERE rc.id = $1::bigint
+                 AND EXISTS (
+                   SELECT 1 FROM reels r
+                   WHERE r.id = rc.reel_id AND r.user_id = $2::uuid
+                 )
+               RETURNING rc.id`,
+              [commentId, me.id]
+            );
+            if (!changed.rows.length) {
+              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            }
+          } else if (action === "pin" || action === "unpin") {
+            const changed = await queryDatabase(
+              `UPDATE reel_comments rc
+               SET pinned_at = CASE WHEN $3::boolean THEN NOW() ELSE NULL END
+               WHERE rc.id = $1::bigint
+                 AND EXISTS (
+                   SELECT 1 FROM reels r
+                   WHERE r.id = rc.reel_id AND r.user_id = $2::uuid
+                 )
+               RETURNING rc.id`,
+              [commentId, me.id, action === "pin"]
+            );
+            if (!changed.rows.length) {
+              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            }
+          }
+
+          return out(200, { success: true });
+        } catch (err) {
+          console.error("[reels/comments/action] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REEL_COMMENT_ACTION_FAILED" });
+        }
       }
 
       // 34. PHASE T3: Comment Reactions

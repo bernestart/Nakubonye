@@ -1,0 +1,140 @@
+      if (path === "/api/reels/action" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        try {
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const reelId = String(b.reelId || "");
+
+          // Kept temporarily so older clients do not fail while rollout completes.
+          // These actions no longer mutate data; like handles its own notification.
+          if (action === "notify" || action === "like_user") {
+            return out(200, { success: true, deprecated: true });
+          }
+
+          const allowed = new Set(["view", "save", "unsave", "like", "unlike"]);
+          if (!allowed.has(action)) {
+            return out(400, { success: false, error: "INVALID_ACTION" });
+          }
+          if (!/^[1-9][0-9]{0,18}$/.test(reelId)) {
+            return out(400, { success: false, error: "INVALID_REEL_ID" });
+          }
+
+          // A caller may only interact with a reel they are allowed to see.
+          const visible = await queryDatabase(`
+            SELECT r.user_id
+            FROM reels r
+            LEFT JOIN user_settings us ON us.user_id = r.user_id
+            WHERE r.id = $1::bigint
+              AND r.is_active = true
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id)
+                   OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)
+              )
+              AND (
+                r.user_id = $2::uuid
+                OR (
+                  (
+                    COALESCE(r.audience, 'public') = 'public'
+                    OR (
+                      r.audience = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                  )
+                  AND (
+                    COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                    OR (
+                      us.who_can_see_reels = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels IN ('following', 'followers')
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = r.user_id
+                          AND f.following_id = $2::uuid
+                      )
+                    )
+                  )
+                )
+              )
+            LIMIT 1
+          `, [reelId, me.id]);
+
+          if (!visible.rows.length) {
+            return out(404, { success: false, error: "REEL_NOT_FOUND" });
+          }
+
+          const ownerId = String(visible.rows[0].user_id);
+
+          if (action === "view") {
+            await queryDatabase(
+              `INSERT INTO reel_views (reel_id, user_id) VALUES ($1::bigint, $2::uuid)`,
+              [reelId, me.id]
+            );
+          } else if (action === "save") {
+            await queryDatabase(
+              `INSERT INTO reel_saves (reel_id, user_id)
+               VALUES ($1::bigint, $2::uuid)
+               ON CONFLICT (reel_id, user_id) DO NOTHING`,
+              [reelId, me.id]
+            );
+          } else if (action === "unsave") {
+            await queryDatabase(
+              `DELETE FROM reel_saves
+               WHERE reel_id = $1::bigint AND user_id = $2::uuid`,
+              [reelId, me.id]
+            );
+          } else if (action === "like") {
+            const inserted = await queryDatabase(
+              `INSERT INTO reel_likes (reel_id, user_id)
+               VALUES ($1::bigint, $2::uuid)
+               ON CONFLICT (reel_id, user_id) DO NOTHING
+               RETURNING reel_id`,
+              [reelId, me.id]
+            );
+
+            // Notify once, only when this request created the like.
+            if (inserted.rows.length && ownerId !== String(me.id)) {
+              await queryDatabase(
+                `INSERT INTO notifications
+                   (user_id, actor_id, type, ref_id, ref_type, body)
+                 VALUES
+                   ($1::uuid, $2::uuid, 'reel_like', $3, 'reel', 'liked your reel')`,
+                [ownerId, me.id, reelId]
+              ).catch((e) => {
+                console.warn("[reels/action] notification failed: " + String((e && e.message) || "").slice(0, 120));
+              });
+            }
+          } else if (action === "unlike") {
+            await queryDatabase(
+              `DELETE FROM reel_likes
+               WHERE reel_id = $1::bigint AND user_id = $2::uuid`,
+              [reelId, me.id]
+            );
+          }
+
+          return out(200, { success: true });
+        } catch (err) {
+          console.error("[reels/action] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REEL_ACTION_FAILED" });
+        }
+      }
+
+
