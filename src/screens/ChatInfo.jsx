@@ -5,6 +5,7 @@ import {
   Bell, BellOff, Eraser, CheckCheck, Ban, Flag, Trash2,
   Phone, Video, Mail, Share2, Users, Smile, Type,
 } from "lucide-react"
+import { API_BASE_URL } from "../lib/api"
 import { supabase } from "../lib/supabase"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
@@ -107,13 +108,16 @@ export default function ChatInfo() {
       setQuickReaction(qrRes.data?.reaction || "")
     }
 
-    // 4. User settings
-    const { data: settings } = await supabase
-      .from("user_settings")
-      .select("show_read_receipts")
-      .eq("user_id", myId)
-      .maybeSingle()
-    setReadReceipts(settings?.show_read_receipts !== false)
+    // 4. User settings (via BFF)
+    try {
+      const sr = await fetch(`${API_BASE_URL}/api/user-settings`)
+      const sj = await sr.json().catch(() => null)
+      const s = sr.ok && sj && sj.success ? sj.settings : null
+      setReadReceipts(s ? s.show_read_receipts !== false : true)
+    } catch (e) {
+      console.warn("[chat-info] settings load failed: " + String((e && e.message) || e).slice(0, 120))
+      setReadReceipts(true)
+    }
     setLoading(false)
   }, [otherId, myId])
 
@@ -161,9 +165,21 @@ export default function ChatInfo() {
   async function toggleReadReceipts() {
     if (!myId || busy) return
     setBusy(true); tap("light")
+    const prev = readReceipts
     const next = !readReceipts
     setReadReceipts(next)
-    await supabase.from("user_settings").update({ show_read_receipts: next }).eq("user_id", myId)
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/user-settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ show_read_receipts: next }),
+      })
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
+    } catch (e) {
+      console.warn("[chat-info] toggle read receipts failed: " + String((e && e.message) || e).slice(0, 120))
+      setReadReceipts(prev)
+    }
     setBusy(false)
   }
 

@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { ArrowLeft } from "lucide-react"
-import { supabase } from "../lib/supabase"
 import { useAuth } from "../lib/auth"
 import { tap } from "../lib/haptic"
 import BrandGlow from "../components/BrandGlow"
@@ -45,26 +44,51 @@ export default function NotificationSettings() {
     if (!myId) return
     ;(async () => {
       setLoading(true)
-      const { data } = await supabase
-        .from("user_settings")
-        .select("notif_likes, notif_comments, notif_matches, notif_messages, notif_story_replies, notif_reel_activity, notif_commerce")
-        .eq("user_id", myId)
-        .maybeSingle()
-      if (data) setSettings(data)
-      else {
-        await fetch(`${API_BASE_URL}/api/user-settings/init`, { method: "POST" }).catch(() => {})
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/user-settings`)
+        const j = await res.json().catch(() => null)
+        if (res.ok && j && j.success && j.settings) {
+          const s = j.settings
+          setSettings({
+            notif_likes: s.notif_likes,
+            notif_comments: s.notif_comments,
+            notif_matches: s.notif_matches,
+            notif_messages: s.notif_messages,
+            notif_story_replies: s.notif_story_replies,
+            notif_reel_activity: s.notif_reel_activity,
+            notif_commerce: s.notif_commerce,
+          })
+        } else {
+          setSettings({})
+        }
+      } catch (e) {
+        console.warn("[notif-settings] load failed: " + String((e && e.message) || e).slice(0, 120))
         setSettings({})
+      } finally {
+        setLoading(false)
       }
-      setLoading(false)
     })()
   }, [myId])
 
   async function update(key, value) {
-    setSettings((cur) => ({ ...cur, [key]: value }))
-    await supabase
-      .from("user_settings")
-      .update({ [key]: value, updated_at: new Date().toISOString() })
-      .eq("user_id", myId)
+    setSettings((cur) => {
+      const prev = cur[key]
+      ;(async () => {
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/user-settings`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [key]: value }),
+          })
+          const j = await res.json().catch(() => null)
+          if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
+        } catch (e) {
+          console.warn("[notif-settings] save failed: " + String((e && e.message) || e).slice(0, 120))
+          setSettings((c) => ({ ...c, [key]: prev }))
+        }
+      })()
+      return { ...cur, [key]: value }
+    })
   }
 
   return (
