@@ -153,10 +153,11 @@ export function getAuth(env) {
       bearer(),
       emailOTP({
         sendVerificationOnSignUp: false,
+        changeEmail: { enabled: true },
         async sendVerificationOTP({ email, otp, type }) {
           // Brevo transactional email. Key and sender live in Cloudflare secrets.
           if (!env.BREVO_API_KEY || !env.BREVO_SENDER_EMAIL) { console.error("[otp] BREVO_API_KEY or BREVO_SENDER_EMAIL not set"); return; }
-          const purpose = type === "sign-in" ? "login" : type === "forget-password" ? "password reset" : "verification";
+          const purpose = type === "sign-in" ? "login" : type === "forget-password" ? "password reset" : type === "change-email" ? "email change" : "verification";
           const r = await fetch("https://api.brevo.com/v3/smtp/email", {
             method: "POST",
             headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json", "accept": "application/json" },
