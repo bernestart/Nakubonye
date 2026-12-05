@@ -122,7 +122,7 @@ export function getAuth(env) {
     },
     emailAndPassword: { enabled: true, requireEmailVerification: true },
     user: {
-      changeEmail: { enabled: true }
+      changeEmail: { enabled: false }
     },
     emailVerification: {
       autoSignInAfterVerification: true,
@@ -153,7 +153,7 @@ export function getAuth(env) {
       bearer(),
       emailOTP({
         sendVerificationOnSignUp: false,
-        changeEmail: { enabled: true },
+        changeEmail: { enabled: true, verifyCurrentEmail: true },
         async sendVerificationOTP({ email, otp, type }) {
           // Brevo transactional email. Key and sender live in Cloudflare secrets.
           if (!env.BREVO_API_KEY || !env.BREVO_SENDER_EMAIL) { console.error("[otp] BREVO_API_KEY or BREVO_SENDER_EMAIL not set"); return; }

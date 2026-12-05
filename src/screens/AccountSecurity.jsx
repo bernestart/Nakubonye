@@ -111,19 +111,43 @@ export default function AccountSecurity() {
     }
   }
 
-  async function requestEmailCode(override) {
+  async function requestCurrentEmailCode(override) {
     setEmailErr(''); setEmailOk(false)
-    const em = (typeof override === 'string' ? override : newEmail).trim().toLowerCase()
-    if (!em.includes('@')) { setEmailErr('Enter a valid email'); return }
-    if (em === (session?.user?.email || '').toLowerCase()) { setEmailErr('That is already your email'); return }
-    if (!session?.user?.email) { setEmailErr('Session expired. Please log in again.'); return }
-    setEmailBusy(true); tap('light')
+
+    const em = (typeof override === 'string' ? override : newEmail)
+      .trim()
+      .toLowerCase()
+
+    if (!em.includes('@')) {
+      setEmailErr('Enter a valid email')
+      return
+    }
+
+    if (em === (session?.user?.email || '').toLowerCase()) {
+      setEmailErr('That is already your email')
+      return
+    }
+
+    if (!session?.user?.email) {
+      setEmailErr('Session expired. Please log in again.')
+      return
+    }
+
+    setEmailBusy(true)
+    tap('light')
+
     try {
-      await authRequest("/api/auth/email-otp/request-email-change", {
+      await authRequest("/api/auth/email-otp/send-verification-otp", {
         method: "POST",
-        body: JSON.stringify({ newEmail: em })
+        body: JSON.stringify({
+          email: session.user.email,
+          type: "email-verification"
+        })
       })
-      setPendingEmail(em); setEmailCode(''); setEmailStep('code')
+
+      setPendingEmail(em)
+      setEmailCode('')
+      setEmailStep('current')
     } catch (e) {
       setEmailErr(e.message || String(e))
     } finally {
@@ -131,26 +155,84 @@ export default function AccountSecurity() {
     }
   }
 
-  async function confirmEmailCode() {
+  async function verifyCurrentEmailCode() {
     setEmailErr('')
+
     const code = emailCode.trim()
-    if (!/^\d{6}$/.test(code)) { setEmailErr('Enter the 6-digit code'); return }
-    setEmailBusy(true); tap('light')
+
+    if (!/^\d{6}$/.test(code)) {
+      setEmailErr('Enter the 6-digit code from your current email')
+      return
+    }
+
+    setEmailBusy(true)
+    tap('light')
+
     try {
-      await authRequest("/api/auth/email-otp/change-email", {
+      await authRequest("/api/auth/email-otp/request-email-change", {
         method: "POST",
-        body: JSON.stringify({ newEmail: pendingEmail, otp: code })
+        body: JSON.stringify({
+          newEmail: pendingEmail,
+          otp: code
+        })
       })
-      setEmailOk(true); setEmailStep('enter'); setNewEmail(''); setEmailCode('')
+
+      setEmailCode('')
+      setEmailStep('new')
     } catch (e) {
-      setEmailErr(/invalid|expired|otp/i.test(e.message || "") ? 'Wrong or expired code. Try again or resend.' : (e.message || String(e)))
+      setEmailErr(
+        /invalid|expired|otp/i.test(e.message || "")
+          ? 'Wrong or expired code. Request a new code and try again.'
+          : (e.message || String(e))
+      )
     } finally {
       setEmailBusy(false)
     }
   }
 
-  function cancelEmailChange() {
-    setEmailStep('enter'); setEmailCode(''); setEmailErr('')
+  async function confirmNewEmailCode() {
+    setEmailErr('')
+
+    const code = emailCode.trim()
+
+    if (!/^\d{6}$/.test(code)) {
+      setEmailErr('Enter the 6-digit code from your new email')
+      return
+    }
+
+    setEmailBusy(true)
+    tap('light')
+
+    try {
+      await authRequest("/api/auth/email-otp/change-email", {
+        method: "POST",
+        body: JSON.stringify({
+          newEmail: pendingEmail,
+          otp: code
+        })
+      })
+
+      setEmailOk(true)
+      setEmailStep('done')
+      setNewEmail('')
+      setEmailCode('')
+    } catch (e) {
+      setEmailErr(
+        /invalid|expired|otp/i.test(e.message || "")
+          ? 'Wrong or expired code. Restart verification to request new codes.'
+          : (e.message || String(e))
+      )
+    } finally {
+      setEmailBusy(false)
+    }
+  }
+
+  function restartEmailChange() {
+    setEmailStep('enter')
+    setEmailCode('')
+    setPendingEmail('')
+    setEmailErr('')
+    setEmailOk(false)
   }
 
   return (
@@ -266,9 +348,11 @@ export default function AccountSecurity() {
             Change email
           </p>
           <div className="flex flex-col gap-3 py-4 border-b border-white/6">
-            {emailStep === 'enter' ? (
+            {emailStep === 'enter' && (
               <div>
-                <label className="block text-muted text-[12px] font-semibold mb-1.5">New email</label>
+                <label className="block text-muted text-[12px] font-semibold mb-1.5">
+                  New email
+                </label>
                 <input
                   type="email"
                   value={newEmail}
@@ -279,21 +363,35 @@ export default function AccountSecurity() {
                   className="w-full bg-elevated border border-white/10 rounded-xl px-4 py-3 text-cream text-[14px] placeholder:text-subtle focus:outline-none focus:border-purple-500 disabled:opacity-50"
                 />
               </div>
-            ) : (
+            )}
+
+            {(emailStep === 'current' || emailStep === 'new') && (
               <div>
-                <label className="block text-muted text-[12px] font-semibold mb-1.5">6-digit code sent to {pendingEmail}</label>
+                <label className="block text-muted text-[12px] font-semibold mb-1.5">
+                  {emailStep === 'current'
+                    ? 'Code sent to your current email'
+                    : 'Code sent to ' + pendingEmail}
+                </label>
                 <input
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   maxLength={6}
                   value={emailCode}
-                  onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  onChange={(e) =>
+                    setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                  }
                   placeholder="123456"
                   disabled={emailBusy}
                   className="w-full bg-elevated border border-white/10 rounded-xl px-4 py-3 text-cream text-[14px] placeholder:text-subtle focus:outline-none focus:border-purple-500 disabled:opacity-50 tracking-[0.3em]"
                 />
               </div>
+            )}
+
+            {emailStep === 'new' && (
+              <p className="text-muted text-[12px] leading-relaxed">
+                Your current email was verified. Now enter the separate code sent to your new email.
+              </p>
             )}
 
             {emailErr && (
@@ -302,37 +400,85 @@ export default function AccountSecurity() {
                 <span>{emailErr}</span>
               </div>
             )}
+
             {emailOk && (
               <div className="flex items-start gap-2 text-emerald-300 text-[12.5px] bg-emerald-500/10 border border-emerald-500/30 rounded-xl px-3 py-2.5">
                 <Check size={14} className="shrink-0 mt-0.5" />
-                <span>Your email is now <strong>{pendingEmail}</strong>.</span>
+                <span>
+                  Your email is now <strong>{pendingEmail}</strong>.
+                </span>
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={emailStep === 'enter' ? requestEmailCode : confirmEmailCode}
-              disabled={emailBusy}
-              className="w-full h-11 rounded-full bg-white/[0.06] border border-white/12 text-cream font-bold text-[14px] disabled:opacity-50 flex items-center justify-center gap-2"
-            >
-              <Mail size={15} strokeWidth={2.4} />
-              {emailBusy ? 'Please wait…' : emailStep === 'enter' ? 'Send code' : 'Confirm code'}
-            </button>
+            {emailStep !== 'done' && (
+              <button
+                type="button"
+                onClick={
+                  emailStep === 'enter'
+                    ? requestCurrentEmailCode
+                    : emailStep === 'current'
+                      ? verifyCurrentEmailCode
+                      : confirmNewEmailCode
+                }
+                disabled={emailBusy}
+                className="w-full h-11 rounded-full bg-white/[0.06] border border-white/12 text-cream font-bold text-[14px] disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                <Mail size={15} strokeWidth={2.4} />
+                {emailBusy
+                  ? 'Please wait…'
+                  : emailStep === 'enter'
+                    ? 'Verify current email'
+                    : emailStep === 'current'
+                      ? 'Verify current code'
+                      : 'Confirm new email'}
+              </button>
+            )}
 
-            {emailStep === 'code' && (
+            {emailStep === 'current' && (
               <div className="flex items-center justify-between text-[12.5px]">
-                <button type="button" onClick={cancelEmailChange} disabled={emailBusy} className="text-muted font-semibold disabled:opacity-50">
+                <button
+                  type="button"
+                  onClick={restartEmailChange}
+                  disabled={emailBusy}
+                  className="text-muted font-semibold disabled:opacity-50"
+                >
                   Use a different email
                 </button>
-                <button type="button" onClick={() => requestEmailCode(pendingEmail)} disabled={emailBusy} className="text-purple-400 font-semibold disabled:opacity-50">
-                  Resend code
+                <button
+                  type="button"
+                  onClick={() => requestCurrentEmailCode(pendingEmail)}
+                  disabled={emailBusy}
+                  className="text-purple-400 font-semibold disabled:opacity-50"
+                >
+                  Resend current code
                 </button>
               </div>
+            )}
+
+            {emailStep === 'new' && (
+              <button
+                type="button"
+                onClick={restartEmailChange}
+                disabled={emailBusy}
+                className="text-muted text-[12.5px] font-semibold disabled:opacity-50"
+              >
+                Restart verification
+              </button>
+            )}
+
+            {emailStep === 'done' && (
+              <button
+                type="button"
+                onClick={restartEmailChange}
+                className="text-purple-400 text-[12.5px] font-semibold"
+              >
+                Change to another email
+              </button>
             )}
           </div>
 
           <p className="text-subtle text-[11.5px] mt-2 leading-relaxed">
-            We'll send a 6-digit code to the new address. Your current email stays active until you enter it.
+            First verify your current email, then verify the new address with a separate 6-digit code. Your email changes only after both checks succeed.
           </p>
         </div>
         {/* Login activity */}

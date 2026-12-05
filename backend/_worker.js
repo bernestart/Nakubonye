@@ -151,7 +151,37 @@ export default {
     if (path.startsWith("/api/auth/")) {
       try {
         const auth = getAuth(env);
+        // [email-change-alert] Old email is read from the authenticated session, never the request body.
+        const isEmailChange = path === "/api/auth/email-otp/change-email" && request.method === "POST";
+        let oldEmail = null;
+        if (isEmailChange) {
+          try {
+            const before = await auth.api.getSession({ headers: request.headers });
+            oldEmail = before && before.user ? before.user.email : null;
+          } catch (e) { console.warn("[email-change-alert] session lookup failed", e && e.message); }
+        }
         const res = await auth.handler(request);
+        if (isEmailChange && oldEmail && res.ok && env.BREVO_API_KEY && env.BREVO_SENDER_EMAIL) {
+          try {
+            const result = await res.clone().json().catch(() => null);
+            if (result && result.success === true) {
+              const when = new Date().toUTCString();
+              const ip = request.headers.get("cf-connecting-ip") || "unknown";
+              const device = (request.headers.get("user-agent") || "unknown device").slice(0, 120);
+              const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+                method: "POST",
+                headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json", "accept": "application/json" },
+                body: JSON.stringify({
+                  sender: { name: "Nakubonye", email: env.BREVO_SENDER_EMAIL },
+                  to: [{ email: oldEmail }],
+                  subject: "Your Nakubonye email was changed",
+                  textContent: "The email on your Nakubonye account was changed from " + oldEmail + " to a new address on " + when + ".\n\nDevice: " + device + "\nIP address: " + ip + "\n\nIf this was you, you can ignore this email.\n\nIf this was not you, someone may have access to your account. Reset your password from the Nakubonye login screen, then sign out of all other devices in Settings > Security.\n\nNakubonye"
+                })
+              });
+              if (!r.ok) console.error("[email-change-alert] Brevo error " + r.status);
+            }
+          } catch (e) { console.error("[email-change-alert] failed", e && e.message); }
+        }
         const h = new Headers(res.headers);
         h.set("Access-Control-Allow-Origin", "*");
         h.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
