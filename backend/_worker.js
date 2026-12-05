@@ -4475,19 +4475,114 @@ export default {
         } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
       }
 
-      // 39. POST /api/reels/bulk — resolve reel ids → reel rows
+      // 39. POST /api/reels/bulk — resolve reel ids → visible reel rows
       if (path === "/api/reels/bulk" && request.method === "POST") {
         const me = await getSessionUser(request, env, url);
-        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
         try {
           const b = await request.json().catch(() => ({}));
-          const ids = Array.isArray(b.ids) ? b.ids.slice(0, 100).map(String) : [];
-          if (!ids.length) return new Response(JSON.stringify({ success: true, data: [] }), { headers: { ...cors, "Content-Type": "application/json" } });
-          const r = await queryDatabase(`SELECT id, video_url, thumbnail_url, caption, created_at FROM reels WHERE id::text = ANY($1::text[]) AND is_active = true ORDER BY created_at DESC LIMIT 30`, [ids]);
-          return new Response(JSON.stringify({ success: true, data: r.rows }), { headers: { ...cors, "Content-Type": "application/json" } });
-        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
-      }
+          const ids = (Array.isArray(b.ids) ? b.ids : [])
+            .map((x) => String(x))
+            .filter((x) => /^[1-9][0-9]{0,18}$/.test(x))
+            .slice(0, 100);
 
+          if (!ids.length) return out(200, { success: true, data: [] });
+
+          const r = await queryDatabase(`
+            WITH requested AS (
+              SELECT id::bigint, ord
+              FROM unnest($1::bigint[]) WITH ORDINALITY AS t(id, ord)
+            )
+            SELECT
+              r.id,
+              r.user_id,
+              r.video_url,
+              r.thumbnail_url,
+              r.caption,
+              r.created_at,
+              r.kind,
+              r.mirrored,
+              r.cover_frame_time,
+              r.audio_track,
+              r.remix_of,
+              r.allow_remix,
+              r.allow_comments,
+              r.view_count,
+              r.like_count,
+              r.save_count
+            FROM requested req
+            JOIN reels r ON r.id = req.id
+            LEFT JOIN user_settings us ON us.user_id = r.user_id
+            WHERE r.is_active = true
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id)
+                   OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM user_mutes um
+                WHERE um.muter_id = $2::uuid
+                  AND um.muted_id = r.user_id
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM reel_hides rh
+                WHERE rh.user_id = $2::uuid
+                  AND rh.reel_id = r.id
+              )
+              AND (
+                r.user_id = $2::uuid
+                OR (
+                  (
+                    COALESCE(r.audience, 'public') = 'public'
+                    OR (
+                      r.audience = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                  )
+                  AND (
+                    COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                    OR (
+                      us.who_can_see_reels = 'matches'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels IN ('following', 'followers')
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = r.user_id
+                          AND f.following_id = $2::uuid
+                      )
+                    )
+                  )
+                )
+              )
+            ORDER BY req.ord ASC
+            LIMIT 100
+          `, [ids, me.id]);
+
+          return out(200, { success: true, data: r.rows });
+        } catch (err) {
+          console.error("[reels/bulk] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REELS_BULK_FAILED" });
+        }
+      }
 
       // 40. POST /api/post-stats/bulk — reaction/comment counts for personal OR community posts
       if (path === "/api/post-stats/bulk" && request.method === "POST") {
