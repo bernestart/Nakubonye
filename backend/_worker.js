@@ -3475,19 +3475,81 @@ export default {
         } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
       }
 
-      // 21. PATCH /api/user-settings — update user_settings (whitelist fields)
+      // 21a. GET /api/user-settings: caller's own full row (auto-creates it)
+      if (path === "/api/user-settings" && request.method === "GET") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          await queryDatabase(`INSERT INTO user_settings (user_id) VALUES ($1::uuid) ON CONFLICT (user_id) DO NOTHING`, [me.id]);
+          const r = await queryDatabase(`SELECT * FROM user_settings WHERE user_id = $1::uuid`, [me.id]);
+          return new Response(JSON.stringify({ success: true, settings: r.rows[0] || null }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // 21b. PATCH /api/user-settings: all 42 editable columns, typed
       if (path === "/api/user-settings" && request.method === "PATCH") {
         const me = await getSessionUser(request, env, url);
         if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
         try {
           const b = await request.json().catch(() => ({}));
-          const allowed = ["show_activity_status", "show_read_receipts"];
+          const BOOL_COLS = new Set([
+            "allow_story_replies", "allow_sharing_to_story", "show_activity_status", "show_read_receipts",
+            "show_location_on_profile", "notif_likes", "notif_comments", "notif_matches", "notif_messages",
+            "notif_story_replies", "notif_reel_activity", "notif_commerce", "tag_review_enabled",
+            "discoverable_phone", "discoverable_email", "discoverable_search_engines", "discoverable_suggestions",
+            "allow_reel_downloads", "allow_reel_remix", "show_typing_indicator", "personalized_ads", "location_services"
+          ]);
+          const TEXT_COLS = new Set([
+            "who_can_message", "who_can_request", "who_can_comment", "who_can_story_reply", "who_can_tag",
+            "profile_visibility", "who_can_see_online", "who_can_see_location", "who_can_see_story",
+            "default_post_audience", "who_can_see_reels", "who_can_add_to_group", "phone_visibility",
+            "email_visibility", "birthday_visibility", "relationship_visibility", "contact_info_visibility",
+            "followers_list_visibility", "matches_list_visibility", "communities_membership_visibility"
+          ]);
           const sets = []; const params = [me.id];
-          for (const k of allowed) if (k in b) { params.push(!!b[k]); sets.push(`${k} = ${params.length}`); }
+          for (const k of Object.keys(b)) {
+            const v = b[k];
+            if (BOOL_COLS.has(k)) {
+              if (typeof v !== "boolean") return new Response(JSON.stringify({ success: false, error: "INVALID_VALUE:" + k }), { status: 400, headers: cors });
+              params.push(v); sets.push(k + " = $" + params.length);
+            } else if (TEXT_COLS.has(k)) {
+              if (typeof v !== "string" || !/^[a-z_]{1,32}$/.test(v)) return new Response(JSON.stringify({ success: false, error: "INVALID_VALUE:" + k }), { status: 400, headers: cors });
+              params.push(v); sets.push(k + " = $" + params.length);
+            }
+          }
           if (!sets.length) return new Response(JSON.stringify({ success: false, error: "NO_FIELDS" }), { status: 400, headers: cors });
+          sets.push("updated_at = now()");
           await queryDatabase(`INSERT INTO user_settings (user_id) VALUES ($1::uuid) ON CONFLICT (user_id) DO NOTHING`, [me.id]);
           await queryDatabase(`UPDATE user_settings SET ${sets.join(", ")} WHERE user_id = $1::uuid`, params);
           return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // 21c. POST /api/user-settings/bulk-privacy: safe-listed fields of OTHER users
+      // Body: { user_ids: [...], fields: [...] }  Returns: { success, privacy: { [user_id]: { field: value } } }
+      // Users with no row are absent from the map: treat as defaults.
+      if (path === "/api/user-settings/bulk-privacy" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const b = await request.json().catch(() => ({}));
+          const READABLE = new Set([
+            "who_can_see_online", "show_activity_status", "who_can_see_story", "who_can_see_reels",
+            "allow_reel_remix", "allow_reel_downloads", "tag_review_enabled", "discoverable_suggestions",
+            "who_can_message", "who_can_comment", "who_can_tag", "who_can_story_reply", "who_can_add_to_group"
+          ]);
+          const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          const ids = (Array.isArray(b.user_ids) ? b.user_ids : []).filter((x) => typeof x === "string" && UUID_RE.test(x)).slice(0, 200);
+          const fields = (Array.isArray(b.fields) ? b.fields : []).filter((f) => READABLE.has(f));
+          if (!ids.length || !fields.length) return new Response(JSON.stringify({ success: true, privacy: {} }), { headers: { ...cors, "Content-Type": "application/json" } });
+          const r = await queryDatabase(`SELECT user_id, ${fields.join(", ")} FROM user_settings WHERE user_id = ANY($1::uuid[])`, [ids]);
+          const privacy = {};
+          for (const row of r.rows) {
+            const o = {};
+            for (const f of fields) o[f] = row[f];
+            privacy[String(row.user_id)] = o;
+          }
+          return new Response(JSON.stringify({ success: true, privacy }), { headers: { ...cors, "Content-Type": "application/json" } });
         } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
       }
 
