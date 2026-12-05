@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
 import { Tag, Share2 } from "lucide-react"
-import { supabase } from "../lib/supabase"
 import { photoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
+import { API_BASE_URL } from "../lib/api"
 import TagPicker from "./TagPicker"
 
 export default function PhotoViewer({ photo, currentUserId, onClose }) {
@@ -16,35 +16,20 @@ export default function PhotoViewer({ photo, currentUserId, onClose }) {
 
   async function loadTags() {
     if (!photo?.id) return
-    const { data: rows } = await supabase
-      .from("photo_tags")
-      .select("id, tagged_user_id, tagger_id")
-      .eq("photo_id", photo.id)
-
-    const ids = [...new Set((rows || []).map((t) => t.tagged_user_id))]
-    let profMap = new Map()
-    if (ids.length > 0) {
-      const { data: profs } = await supabase
-        .from("profiles")
-        .select("id, display_name, username")
-        .in("id", ids)
-      ;(profs || []).forEach((p) => profMap.set(p.id, p))
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/photo-tags?photo_id=${encodeURIComponent(photo.id)}`)
+      const j = await res.json().catch(() => null)
+      if (res.ok && j && j.success) setTags(j.tags || [])
+    } catch (e) {
+      console.warn("[photo-viewer] load tags failed: " + String((e && e.message) || e).slice(0, 120))
     }
-
-    setTags(
-      (rows || []).map((t) => ({
-        ...t,
-        profile: profMap.get(t.tagged_user_id) || null,
-      }))
-    )
   }
 
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       if (!photo?.id) return
-      await loadTags()
-      if (cancelled) return
+      if (!cancelled) await loadTags()
     })()
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -54,56 +39,23 @@ export default function PhotoViewer({ photo, currentUserId, onClose }) {
     if (!photo?.id || !currentUserId || busy) return
     setBusy(true); setError("")
     try {
+      // Remove tags the user cleared
       const currentIds = new Set(tags.map((t) => t.tagged_user_id))
       const nextIds = new Set(selectedUsers.map((u) => u.id))
-
-      // Remove tags
-      const toRemove = tags.filter((t) => !nextIds.has(t.tagged_user_id))
+      const toRemove = tags.filter((t) => !nextIds.has(t.tagged_user_id) && (t.tagger_id === currentUserId || isOwner))
       for (const t of toRemove) {
-        await supabase.from("photo_tags").delete().eq("id", t.id)
+        await fetch(`${API_BASE_URL}/api/photo-tags/${encodeURIComponent(t.id)}`, { method: "DELETE" }).catch(() => {})
       }
-
-      // Add tags
-      const toAdd = selectedUsers.filter(
-        (u) => !currentIds.has(u.id) && u.id !== currentUserId
-      )
-
-      // Look up recipient tag-review settings in one query
-      let reviewMap = new Map()
+      // Add new tags (server decides status + writes notifications)
+      const toAdd = selectedUsers.filter((u) => !currentIds.has(u.id) && u.id !== currentUserId)
       if (toAdd.length > 0) {
-        const { data: settingsRows } = await supabase
-          .from("user_settings")
-          .select("user_id, tag_review_enabled")
-          .in("user_id", toAdd.map((u) => u.id))
-        ;(settingsRows || []).forEach((r) => reviewMap.set(r.user_id, r.tag_review_enabled === true))
-      }
-
-      for (const u of toAdd) {
-        const requiresReview = reviewMap.get(u.id) === true
-        const status = requiresReview ? "pending" : "approved"
-
-        const { error: tagErr } = await supabase.from("photo_tags").insert({
-          photo_id: photo.id,
-          tagged_user_id: u.id,
-          tagger_id: currentUserId,
-          status,
+        const res = await fetch(`${API_BASE_URL}/api/photo-tags`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ photo_id: photo.id, tagged_user_ids: toAdd.map((u) => u.id) }),
         })
-        if (tagErr) continue
-
-        try {
-          await supabase.from("notifications").insert({
-            user_id: u.id,
-            actor_id: currentUserId,
-            type: requiresReview ? "photo_tag_pending" : "photo_tag",
-            ref_id: String(photo.id),
-            ref_type: "photo",
-            body: requiresReview
-              ? "tagged you in a photo — review needed"
-              : "tagged you in a photo",
-          })
-        } catch (e) {
-          console.warn("photo tag notification failed", e)
-        }
+        const j = await res.json().catch(() => null)
+        if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
       }
       await loadTags()
     } catch (e) {
@@ -118,11 +70,9 @@ export default function PhotoViewer({ photo, currentUserId, onClose }) {
     if (!myTag || busy) return
     setBusy(true); setError("")
     try {
-      const { error: delErr } = await supabase
-        .from("photo_tags")
-        .delete()
-        .eq("id", myTag.id)
-      if (delErr) throw delErr
+      const res = await fetch(`${API_BASE_URL}/api/photo-tags/${encodeURIComponent(myTag.id)}`, { method: "DELETE" })
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
       setTags((cur) => cur.filter((t) => t.id !== myTag.id))
     } catch (e) {
       setError(e.message || String(e))
@@ -131,7 +81,28 @@ export default function PhotoViewer({ photo, currentUserId, onClose }) {
     }
   }
 
+  async function approveMyTag() {
+    if (!myTag || busy || myTag.status !== "pending") return
+    setBusy(true); setError("")
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/photo-tags/${encodeURIComponent(myTag.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "approved" }),
+      })
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
+      setTags((cur) => cur.map((t) => t.id === myTag.id ? { ...t, status: "approved" } : t))
+    } catch (e) {
+      setError(e.message || String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   if (!photo) return null
+
+  const visibleTags = tags.filter((t) => t.status === "approved" || t.tagged_user_id === currentUserId || t.tagger_id === currentUserId || isOwner)
 
   return (
     <div
@@ -153,25 +124,26 @@ export default function PhotoViewer({ photo, currentUserId, onClose }) {
         onClick={(e) => e.stopPropagation()}
       />
 
-      {tags.length > 0 && (
+      {visibleTags.length > 0 && (
         <div
           className="absolute left-0 right-0 px-4 flex flex-wrap gap-1.5 justify-center"
           style={{ bottom: 88 }}
           onClick={(e) => e.stopPropagation()}
         >
-          {tags.map((t) => (
+          {visibleTags.map((t) => (
             <span
               key={t.id}
-              className="px-2.5 py-1 rounded-full bg-white/15 text-white text-[12px] font-semibold"
+              className={"px-2.5 py-1 rounded-full text-[12px] font-semibold " + (t.status === "pending" ? "bg-amber-500/20 border border-amber-500/40 text-amber-200" : "bg-white/15 text-white")}
             >
               {t.profile?.display_name || t.profile?.username || "Tagged"}
+              {t.status === "pending" ? " · pending" : ""}
             </span>
           ))}
         </div>
       )}
 
       <div
-        className="absolute bottom-0 left-0 right-0 p-4 flex items-center gap-2 justify-center"
+        className="absolute bottom-0 left-0 right-0 p-4 flex items-center gap-2 justify-center flex-wrap"
         style={{ paddingBottom: "max(20px, var(--safe-bottom, 8px))" }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -198,6 +170,15 @@ export default function PhotoViewer({ photo, currentUserId, onClose }) {
           <Share2 size={14} /> Share
         </button>
 
+        {!isOwner && myTag && myTag.status === "pending" && (
+          <button
+            onClick={approveMyTag}
+            disabled={busy}
+            className="h-10 px-4 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-[13px] font-bold active:scale-[0.98] transition-transform disabled:opacity-50"
+          >
+            Approve
+          </button>
+        )}
         {!isOwner && myTag && (
           <button
             onClick={removeMyTag}

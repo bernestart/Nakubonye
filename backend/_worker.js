@@ -3733,16 +3733,123 @@ export default {
         } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
       }
 
-      // 28. DELETE /api/photo-tags?taggerId=X&taggedId=Y
-      if (path === "/api/photo-tags" && request.method === "DELETE") {
+            // GET /api/photo-tags?photo_id=... — list tags with profile info
+      // Pending tags are only visible to: the tagger, the tagged user, the photo owner
+      if (path === "/api/photo-tags" && request.method === "GET") {
         const me = await getSessionUser(request, env, url);
         if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
         try {
-          const taggerId = String(url.searchParams.get("taggerId") || "").toLowerCase();
-          const taggedId = String(url.searchParams.get("taggedId") || "").toLowerCase();
-          if (!taggerId || !taggedId) return new Response(JSON.stringify({ success: false, error: "MISSING_PARAMS" }), { status: 400, headers: cors });
-          if (![taggerId, taggedId].includes(me.id.toLowerCase())) return new Response(JSON.stringify({ success: false, error: "FORBIDDEN" }), { status: 403, headers: cors });
-          await queryDatabase(`DELETE FROM photo_tags WHERE tagger_id = $1::uuid AND tagged_user_id = $2::uuid`, [taggerId, taggedId]);
+          const photoId = String(url.searchParams.get("photo_id") || "");
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(photoId)) {
+            return new Response(JSON.stringify({ success: false, error: "INVALID_PHOTO_ID" }), { status: 400, headers: cors });
+          }
+          const owner = await queryDatabase(`SELECT user_id FROM photos WHERE id = $1::uuid`, [photoId]);
+          if (!owner.rows.length) return new Response(JSON.stringify({ success: false, error: "PHOTO_NOT_FOUND" }), { status: 404, headers: cors });
+          const ownerId = String(owner.rows[0].user_id);
+          const r = await queryDatabase(`
+            SELECT pt.id, pt.tagged_user_id, pt.tagger_id, pt.status, pt.created_at,
+                   p.display_name, p.username
+            FROM photo_tags pt
+            LEFT JOIN profiles p ON p.id = pt.tagged_user_id
+            WHERE pt.photo_id = $1::uuid
+              AND (pt.status = 'approved' OR pt.tagged_user_id = $2::uuid OR pt.tagger_id = $2::uuid OR $2::uuid = $3::uuid)
+            ORDER BY pt.created_at ASC
+          `, [photoId, me.id, ownerId]);
+          return new Response(JSON.stringify({
+            success: true,
+            tags: r.rows.map((t) => ({
+              id: t.id,
+              tagged_user_id: t.tagged_user_id,
+              tagger_id: t.tagger_id,
+              status: t.status,
+              created_at: t.created_at,
+              profile: t.display_name || t.username ? { display_name: t.display_name, username: t.username } : null,
+            })),
+          }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // POST /api/photo-tags — add tags (server sets status from each recipient's tag_review_enabled)
+      // Body: { photo_id, tagged_user_ids: [uuid, ...] }
+      if (path === "/api/photo-tags" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const b = await request.json().catch(() => ({}));
+          const photoId = String(b.photo_id || "");
+          const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!UUID_RE.test(photoId)) return new Response(JSON.stringify({ success: false, error: "INVALID_PHOTO_ID" }), { status: 400, headers: cors });
+          const myId = String(me.id).toLowerCase();
+          const ids = (Array.isArray(b.tagged_user_ids) ? b.tagged_user_ids : [])
+            .map((x) => String(x).toLowerCase())
+            .filter((x) => UUID_RE.test(x) && x !== myId)
+            .slice(0, 30);
+          if (!ids.length) return new Response(JSON.stringify({ success: false, error: "NO_VALID_TARGETS" }), { status: 400, headers: cors });
+          // Verify photo exists
+          const photo = await queryDatabase(`SELECT user_id FROM photos WHERE id = $1::uuid`, [photoId]);
+          if (!photo.rows.length) return new Response(JSON.stringify({ success: false, error: "PHOTO_NOT_FOUND" }), { status: 404, headers: cors });
+          // Exclude blocks in either direction + self + existing tags
+          const [blocked, existing, prefs, profs] = await Promise.all([
+            queryDatabase(`SELECT CASE WHEN blocker_id = $1::uuid THEN blocked_id ELSE blocker_id END AS other_id FROM blocks WHERE (blocker_id = $1::uuid AND blocked_id = ANY($2::uuid[])) OR (blocked_id = $1::uuid AND blocker_id = ANY($2::uuid[]))`, [myId, ids]),
+            queryDatabase(`SELECT tagged_user_id FROM photo_tags WHERE photo_id = $1::uuid AND tagged_user_id = ANY($2::uuid[])`, [photoId, ids]),
+            queryDatabase(`SELECT user_id, tag_review_enabled FROM user_settings WHERE user_id = ANY($1::uuid[])`, [ids]),
+            queryDatabase(`SELECT id, display_name, username FROM profiles WHERE id = ANY($1::uuid[]) AND is_active = true`, [ids]),
+          ]);
+          const blockedSet = new Set(blocked.rows.map((r) => String(r.other_id)));
+          const existingSet = new Set(existing.rows.map((r) => String(r.tagged_user_id)));
+          const reviewMap = new Map(prefs.rows.map((r) => [String(r.user_id), r.tag_review_enabled === true]));
+          const activeSet = new Set(profs.rows.map((r) => String(r.id)));
+          const toInsert = ids.filter((id) => !blockedSet.has(id) && !existingSet.has(id) && activeSet.has(id));
+          if (!toInsert.length) return new Response(JSON.stringify({ success: true, tags: [], skipped: ids.length }), { headers: { ...cors, "Content-Type": "application/json" } });
+          const saved = [];
+          for (const uid of toInsert) {
+            const needsReview = reviewMap.get(uid) === true;
+            const status = needsReview ? "pending" : "approved";
+            const ins = await queryDatabase(`INSERT INTO photo_tags (photo_id, tagged_user_id, tagger_id, status) VALUES ($1::uuid, $2::uuid, $3::uuid, $4) RETURNING id, created_at`, [photoId, uid, myId, status]);
+            const row = ins.rows[0];
+            saved.push({ id: row.id, tagged_user_id: uid, tagger_id: myId, status, created_at: row.created_at });
+            await queryDatabase(`INSERT INTO notifications (user_id, actor_id, type, ref_id, ref_type, body) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6)`, [uid, myId, needsReview ? "photo_tag_pending" : "photo_tag", photoId, "photo", needsReview ? "tagged you in a photo — review needed" : "tagged you in a photo"]).catch((e) => { console.warn("[photo-tags] notif insert failed: " + String((e && e.message) || "").slice(0, 120)); });
+          }
+          // Return the saved tags + their profiles so the client can update without a refetch
+          const savedProfs = profs.rows.filter((p) => toInsert.includes(String(p.id)));
+          const profMap = new Map(savedProfs.map((p) => [String(p.id), p]));
+          return new Response(JSON.stringify({
+            success: true,
+            tags: saved.map((t) => ({ ...t, profile: profMap.get(t.tagged_user_id) ? { display_name: profMap.get(t.tagged_user_id).display_name, username: profMap.get(t.tagged_user_id).username } : null })),
+            skipped: ids.length - toInsert.length,
+          }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // DELETE /api/photo-tags/:id — remove one tag (tagger, tagged, or photo owner only)
+      if (path.startsWith("/api/photo-tags/") && request.method === "DELETE") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const tagId = path.slice("/api/photo-tags/".length);
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tagId)) {
+            return new Response(JSON.stringify({ success: false, error: "INVALID_TAG_ID" }), { status: 400, headers: cors });
+          }
+          // Only tagger, tagged, or photo owner can delete
+          const r = await queryDatabase(`DELETE FROM photo_tags WHERE id = $1::uuid AND (tagger_id = $2::uuid OR tagged_user_id = $2::uuid OR photo_id IN (SELECT id FROM photos WHERE user_id = $2::uuid)) RETURNING id`, [tagId, me.id]);
+          if (!r.rows.length) return new Response(JSON.stringify({ success: false, error: "NOT_FOUND_OR_FORBIDDEN" }), { status: 404, headers: cors });
+          return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
+        } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
+      }
+
+      // PATCH /api/photo-tags/:id — approve a pending tag (tagged user only)
+      if (path.startsWith("/api/photo-tags/") && request.method === "PATCH") {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        try {
+          const tagId = path.slice("/api/photo-tags/".length);
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tagId)) {
+            return new Response(JSON.stringify({ success: false, error: "INVALID_TAG_ID" }), { status: 400, headers: cors });
+          }
+          const b = await request.json().catch(() => ({}));
+          if (b.status !== "approved") return new Response(JSON.stringify({ success: false, error: "ONLY_APPROVE_SUPPORTED" }), { status: 400, headers: cors });
+          const r = await queryDatabase(`UPDATE photo_tags SET status = 'approved' WHERE id = $1::uuid AND tagged_user_id = $2::uuid AND status = 'pending' RETURNING id`, [tagId, me.id]);
+          if (!r.rows.length) return new Response(JSON.stringify({ success: false, error: "NOT_FOUND_OR_FORBIDDEN" }), { status: 404, headers: cors });
           return new Response(JSON.stringify({ success: true }), { headers: { ...cors, "Content-Type": "application/json" } });
         } catch (err) { return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500, headers: cors }); }
       }
