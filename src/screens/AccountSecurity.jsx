@@ -86,7 +86,7 @@ export default function AccountSecurity() {
   async function changePassword() {
     setPwErr(''); setPwOk(false)
     if (!currentPw) { setPwErr('Enter your current password'); return }
-    if (newPw.length < 6) { setPwErr('New password must be at least 6 characters'); return }
+    if (newPw.length < 8) { setPwErr('New password must be at least 8 characters'); return }
     if (newPw !== confirmPw) { setPwErr('Passwords do not match'); return }
     if (!session?.user?.email) { setPwErr('Session expired. Please log in again.'); return }
     setPwBusy(true); tap('light')
