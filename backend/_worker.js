@@ -512,7 +512,7 @@ export default {
             R("SELECT conversation_id FROM conversation_deletes WHERE user_id = $1::uuid", U),
             R("SELECT group_id FROM group_deletes WHERE user_id = $1::uuid", U),
             R("SELECT COUNT(*)::int AS n FROM message_requests WHERE recipient_id = $1::uuid AND status = 'pending'", U),
-            R("SELECT following_id FROM follows WHERE follower_id = $1::uuid", U),
+            R("SELECT follower_id FROM follows WHERE following_id = $1::uuid", U),
             R("SELECT blocker_id, blocked_id FROM blocks WHERE blocker_id = $1::uuid OR blocked_id = $1::uuid", U),
             R("SELECT conversation_id, last_read_at FROM conversation_reads WHERE user_id = $1::uuid", U),
             R("SELECT conversation_id FROM conversation_mutes WHERE user_id = $1::uuid", U),
@@ -577,7 +577,7 @@ export default {
           const blockSet = new Set();
           for (const b of blockRows) { if (String(b.blocker_id) === uid) blockSet.add(String(b.blocked_id)); if (String(b.blocked_id) === uid) blockSet.add(String(b.blocker_id)); }
           const matchSet = new Set(matches.map((x) => String(x.user_one_id) === uid ? String(x.user_two_id) : String(x.user_one_id)));
-          const followSet = new Set(myFollows.map((f) => String(f.following_id)));
+          const followSet = new Set(myFollows.map((f) => String(f.follower_id)));
           const sMap = new Map(settings.map((r) => [String(r.user_id), r]));
           const online = onlineRows.filter((u) => {
             const id = String(u.id);
@@ -608,6 +608,89 @@ export default {
         } catch (err) {
           console.error("[inbox] " + String((err && err.message) || "").slice(0, 200));
           return out(500, { success: false, error: "INBOX_FAILED" });
+        }
+      }
+
+      // GET /api/online — server-filtered online users
+      if (path === "/api/online" && request.method === "GET") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        const myId = String(me.id).toLowerCase();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(myId)) {
+          return out(409, { success: false, error: "LEGACY_ACCOUNT_ID" });
+        }
+
+        try {
+          const r = await queryDatabase(`
+            SELECT
+              p.id,
+              p.display_name,
+              p.username,
+              p.is_verified,
+              p.city,
+              p.last_seen_at,
+              (
+                SELECT pp.storage_path
+                FROM profile_photos pp
+                WHERE pp.user_id = p.id
+                ORDER BY pp.is_primary DESC, pp.display_order ASC
+                LIMIT 1
+              ) AS photo_path
+            FROM profiles p
+            LEFT JOIN user_settings us ON us.user_id = p.id
+            WHERE p.id <> $1::uuid
+              AND p.is_active = true
+              AND p.last_seen_at > NOW() - INTERVAL '2 minutes'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $1::uuid AND b.blocked_id = p.id)
+                   OR (b.blocker_id = p.id AND b.blocked_id = $1::uuid)
+              )
+              AND COALESCE(us.show_activity_status, true) = true
+              AND (
+                COALESCE(us.who_can_see_online, 'everyone') = 'everyone'
+                OR (
+                  us.who_can_see_online = 'matches'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM matches m
+                    WHERE (m.user_one_id = $1::uuid AND m.user_two_id = p.id)
+                       OR (m.user_two_id = $1::uuid AND m.user_one_id = p.id)
+                  )
+                )
+                OR (
+                  us.who_can_see_online IN ('following', 'followers')
+                  AND EXISTS (
+                    SELECT 1
+                    FROM follows f
+                    WHERE f.follower_id = p.id
+                      AND f.following_id = $1::uuid
+                  )
+                )
+              )
+            ORDER BY p.last_seen_at DESC
+            LIMIT 50
+          `, [myId]);
+
+          return out(200, {
+            success: true,
+            people: r.rows.map((row) => ({
+              id: String(row.id),
+              display_name: row.display_name,
+              username: row.username,
+              is_verified: row.is_verified,
+              city: row.city,
+              last_seen_at: row.last_seen_at,
+              photo_path: row.photo_path || null,
+            })),
+          });
+        } catch (err) {
+          console.error("[online] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "ONLINE_FAILED" });
         }
       }
 
@@ -1586,7 +1669,7 @@ export default {
               ? queryDatabase("SELECT id, community_id, author_id, content, image_path, image_paths, created_at, pinned_until FROM community_posts WHERE community_id = ANY($1::bigint[]) AND created_at < $2::timestamptz ORDER BY created_at DESC LIMIT 20", [myCommIds.map(Number), cursor])
               : { rows: [] },
             queryDatabase("SELECT id, user_id, content, image_path, image_paths, audience, created_at, location_text, feeling_text, publish_at FROM user_posts WHERE user_id = ANY($1::uuid[]) AND is_active = true AND created_at < $2::timestamptz AND publish_at <= NOW() ORDER BY created_at DESC LIMIT 20", [[myId, ...matchIds, ...followIds].filter(Boolean), cursor]),
-            queryDatabase("SELECT id, user_id, video_url, thumbnail_url, caption, mirrored, cover_frame_time, created_at FROM reels WHERE is_active = true AND audience = 'public' AND created_at < $1::timestamptz ORDER BY created_at DESC LIMIT 4", [cursor]),
+            queryDatabase("SELECT r.id, r.user_id, r.video_url, r.thumbnail_url, r.caption, r.mirrored, r.cover_frame_time, r.created_at FROM reels r LEFT JOIN user_settings us ON us.user_id = r.user_id WHERE r.is_active = true AND r.audience = 'public' AND r.created_at < $1::timestamptz AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id) OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)) AND (r.user_id = $2::uuid OR COALESCE(us.who_can_see_reels, 'everyone') = 'everyone' OR (us.who_can_see_reels = 'matches' AND EXISTS (SELECT 1 FROM matches m WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id) OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id))) OR (us.who_can_see_reels IN ('following', 'followers') AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid))) ORDER BY r.created_at DESC LIMIT 4", [cursor, myId]),
             queryDatabase("SELECT id, seller_id, title, description, price, currency, category, location, image_paths, created_at FROM listings WHERE status = 'active' AND created_at < $1::timestamptz ORDER BY created_at DESC LIMIT 6", [cursor]),
             queryDatabase("SELECT id, provider_id, title, description, price, currency, category, duration_minutes, location, image_paths, created_at FROM services WHERE status = 'active' AND created_at < $1::timestamptz ORDER BY created_at DESC LIMIT 6", [cursor]),
             queryDatabase("SELECT post_id, post_type FROM post_hides WHERE user_id = $1::uuid", [myId]),

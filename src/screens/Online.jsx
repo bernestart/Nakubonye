@@ -2,46 +2,10 @@ import { useCallback, useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { ArrowLeft, Users, RefreshCw } from "lucide-react"
 import VerifiedBadge from "../components/VerifiedBadge"
-import { supabase } from "../lib/supabase"
+import { API_BASE_URL } from '../lib/api';
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
-
-async function filterVisibleOnline(people, myId) {
-  if (!people.length || !myId) return people
-  const ids = people.map((u) => u.id)
-  const [settingsRes, blocksRes, matchesRes, followsRes] = await Promise.all([
-    supabase.from('user_settings').select('user_id, who_can_see_online, show_activity_status').in('user_id', ids),
-    supabase.from('blocks').select('blocker_id, blocked_id').or(`blocker_id.eq.${myId},blocked_id.eq.${myId}`),
-    supabase.from('matches').select('user_one_id, user_two_id').or(`user_one_id.eq.${myId},user_two_id.eq.${myId}`),
-    supabase.from('follows').select('following_id').eq('follower_id', myId),
-  ])
-  const sMap = new Map((settingsRes.data || []).map((r) => [r.user_id, r]))
-  const blockSet = new Set()
-  ;(blocksRes.data || []).forEach((b) => {
-    if (b.blocker_id === myId) blockSet.add(b.blocked_id)
-    if (b.blocked_id === myId) blockSet.add(b.blocker_id)
-  })
-  const matchSet = new Set()
-  ;(matchesRes.data || []).forEach((m) => {
-    if (m.user_one_id === myId) matchSet.add(m.user_two_id)
-    if (m.user_two_id === myId) matchSet.add(m.user_one_id)
-  })
-  const followSet = new Set((followsRes.data || []).map((f) => f.following_id))
-
-  return people.filter((u) => {
-    if (blockSet.has(u.id)) return false
-    const row = sMap.get(u.id)
-    if (!row) return true
-    if (row.show_activity_status === false) return false
-    const v = row.who_can_see_online || 'everyone'
-    if (v === 'nobody') return false
-    if (v === 'everyone') return true
-    if (v === 'matches') return matchSet.has(u.id)
-    if (v === 'following') return followSet.has(u.id)
-    return true
-  })
-}
 
 export default function Online() {
   const nav = useNavigate()
@@ -53,30 +17,16 @@ export default function Online() {
   const load = useCallback(async () => {
     if (!myId) return
     setLoading(true)
-    const cutoff = new Date(Date.now() - 2 * 60 * 1000).toISOString()
-    const { data: rows } = await supabase
-      .from("profiles")
-      .select("id, display_name, username, is_verified, city, last_seen_at")
-      .gt("last_seen_at", cutoff)
-      .neq("id", myId)
-      .eq("is_active", true)
-      .order("last_seen_at", { ascending: false })
-      .limit(50)
-
-    const list = rows || []
-    if (list.length > 0) {
-      const { data: ph } = await supabase
-        .from("profile_photos")
-        .select("user_id, storage_path, is_primary, display_order")
-        .in("user_id", list.map((u) => u.id))
-        .order("is_primary", { ascending: false })
-        .order("display_order", { ascending: true })
-      const map = new Map()
-      ;(ph || []).forEach((p) => { if (!map.has(p.user_id)) map.set(p.user_id, p.storage_path) })
-      list.forEach((u) => { u.photo_url = publicPhotoUrl(map.get(u.id)) })
+    try {
+      const res = await fetch(API_BASE_URL + "/api/online")
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
+      setPeople((j.people || []).map((u) => ({ ...u, photo_url: publicPhotoUrl(u.photo_path) })))
+    } catch (e) {
+      console.warn("[online] load failed: " + String((e && e.message) || e).slice(0, 120))
+    } finally {
+      setLoading(false)
     }
-    setPeople(await filterVisibleOnline(list, myId))
-    setLoading(false)
   }, [myId])
 
   useEffect(() => { load() }, [load])

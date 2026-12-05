@@ -1,0 +1,83 @@
+      // GET /api/online — server-filtered online users
+      if (path === "/api/online" && request.method === "GET") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        const myId = String(me.id).toLowerCase();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(myId)) {
+          return out(409, { success: false, error: "LEGACY_ACCOUNT_ID" });
+        }
+
+        try {
+          const r = await queryDatabase(`
+            SELECT
+              p.id,
+              p.display_name,
+              p.username,
+              p.is_verified,
+              p.city,
+              p.last_seen_at,
+              (
+                SELECT pp.storage_path
+                FROM profile_photos pp
+                WHERE pp.user_id = p.id
+                ORDER BY pp.is_primary DESC, pp.display_order ASC
+                LIMIT 1
+              ) AS photo_path
+            FROM profiles p
+            LEFT JOIN user_settings us ON us.user_id = p.id
+            WHERE p.id <> $1::uuid
+              AND p.is_active = true
+              AND p.last_seen_at > NOW() - INTERVAL '2 minutes'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $1::uuid AND b.blocked_id = p.id)
+                   OR (b.blocker_id = p.id AND b.blocked_id = $1::uuid)
+              )
+              AND COALESCE(us.show_activity_status, true) = true
+              AND (
+                COALESCE(us.who_can_see_online, 'everyone') = 'everyone'
+                OR (
+                  us.who_can_see_online = 'matches'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM matches m
+                    WHERE (m.user_one_id = $1::uuid AND m.user_two_id = p.id)
+                       OR (m.user_two_id = $1::uuid AND m.user_one_id = p.id)
+                  )
+                )
+                OR (
+                  us.who_can_see_online IN ('following', 'followers')
+                  AND EXISTS (
+                    SELECT 1
+                    FROM follows f
+                    WHERE f.follower_id = p.id
+                      AND f.following_id = $1::uuid
+                  )
+                )
+              )
+            ORDER BY p.last_seen_at DESC
+            LIMIT 50
+          `, [myId]);
+
+          return out(200, {
+            success: true,
+            people: r.rows.map((row) => ({
+              id: String(row.id),
+              display_name: row.display_name,
+              username: row.username,
+              is_verified: row.is_verified,
+              city: row.city,
+              last_seen_at: row.last_seen_at,
+              photo_path: row.photo_path || null,
+            })),
+          });
+        } catch (err) {
+          console.error("[online] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "ONLINE_FAILED" });
+        }
+      }
+
