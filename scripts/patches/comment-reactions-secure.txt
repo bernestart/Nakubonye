@@ -1,0 +1,103 @@
+      // 10) POST /api/comment_reactions — set/remove MY reaction on a comment
+      // Body: { source: "personal"|"community"|"reel", commentId, action: "set"|"remove", reaction }
+      // Legacy actions "insert"/"update" are treated as "set".
+      if (path === "/api/comment_reactions" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+        try {
+          const b = await request.json().catch(() => ({}));
+          // Fixed table map: client never supplies a table name
+          const MAP = {
+            personal:  { react: "user_comment_reactions",      comments: "user_post_comments" },
+            community: { react: "community_comment_reactions", comments: "community_post_comments" },
+            reel:      { react: "reel_comment_reactions",      comments: "reel_comments" },
+          };
+          const source = String(b.source || "personal");
+          const t = Object.prototype.hasOwnProperty.call(MAP, source) ? MAP[source] : null;
+          if (!t) return out(400, { success: false, error: "BAD_SOURCE" });
+
+          const commentId = String(b.commentId || "");
+          if (!/^[1-9][0-9]{0,18}$/.test(commentId)) return out(400, { success: false, error: "INVALID_COMMENT_ID" });
+
+          const action = String(b.action || "set");
+          if (!["set", "insert", "update", "remove"].includes(action)) return out(400, { success: false, error: "INVALID_ACTION" });
+
+          // Removing my own reaction never needs a visibility check
+          if (action === "remove") {
+            await queryDatabase(
+              `DELETE FROM ${t.react} WHERE comment_id = $1::bigint AND user_id = $2::uuid`,
+              [commentId, me.id]
+            );
+            return out(200, { success: true });
+          }
+
+          const reaction = typeof b.reaction === "string" ? b.reaction.trim() : "";
+          if (!reaction || reaction.length > 32) return out(400, { success: false, error: "INVALID_REACTION" });
+
+          // Reel comments: the reel itself must be visible to me
+          const reelClause = source !== "reel" ? "" : `
+              AND EXISTS (
+                SELECT 1
+                FROM reels r
+                LEFT JOIN user_settings us ON us.user_id = r.user_id
+                WHERE r.id = c.reel_id
+                  AND r.is_active = true
+                  AND NOT EXISTS (
+                    SELECT 1 FROM blocks b2
+                    WHERE (b2.blocker_id = $2::uuid AND b2.blocked_id = r.user_id)
+                       OR (b2.blocker_id = r.user_id AND b2.blocked_id = $2::uuid)
+                  )
+                  AND (
+                    r.user_id = $2::uuid
+                    OR (
+                      (
+                        COALESCE(r.audience, 'public') = 'public'
+                        OR (r.audience = 'matches' AND EXISTS (
+                              SELECT 1 FROM matches m
+                              WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                                 OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
+                      )
+                      AND (
+                        COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                        OR (us.who_can_see_reels = 'matches' AND EXISTS (
+                              SELECT 1 FROM matches m
+                              WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                                 OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
+                        OR (us.who_can_see_reels IN ('following', 'followers') AND EXISTS (
+                              SELECT 1 FROM follows f
+                              WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid))
+                      )
+                    )
+                  )
+              )`;
+
+          // Comment must exist, not be deleted, and its author must not be blocked either way
+          const ok = await queryDatabase(`
+            SELECT 1
+            FROM ${t.comments} c
+            WHERE c.id = $1::bigint
+              AND c.deleted_at IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM blocks bl
+                WHERE (bl.blocker_id = $2::uuid AND bl.blocked_id = c.user_id)
+                   OR (bl.blocker_id = c.user_id AND bl.blocked_id = $2::uuid)
+              )${reelClause}
+            LIMIT 1
+          `, [commentId, me.id]);
+          if (!ok.rows.length) return out(404, { success: false, error: "COMMENT_NOT_FOUND" });
+
+          await queryDatabase(
+            `INSERT INTO ${t.react} (comment_id, user_id, reaction)
+             VALUES ($1::bigint, $2::uuid, $3)
+             ON CONFLICT (comment_id, user_id) DO UPDATE SET reaction = EXCLUDED.reaction`,
+            [commentId, me.id, reaction]
+          );
+          return out(200, { success: true });
+        } catch (err) {
+          console.error("[comment_reactions] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "COMMENT_REACTION_FAILED" });
+        }
+      }
+
