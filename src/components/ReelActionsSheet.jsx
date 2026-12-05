@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { X, Flag, EyeOff, AlertTriangle , Trash2 , Bookmark, Link2 , Repeat2 } from "lucide-react"
 import { supabase } from "../lib/supabase"
+import { API_BASE_URL } from "../lib/api"
 import { useAuth } from "../lib/auth"
 import { tap } from "../lib/haptic"
 
@@ -17,18 +18,23 @@ export default function ReelActionsSheet({ reel, onClose, onHidden, onDeleted, o
   const { session } = useAuth()
   const myId = session?.user?.id
 
-  // Fetch author-level allow_reel_remix preference
+  // Fetch author-level allow_reel_remix preference (via BFF bulk-privacy)
   useEffect(() => {
     if (!reel?.user_id) return
     let cancelled = false
     ;(async () => {
       try {
-        const { data } = await supabase
-          .from("user_settings")
-          .select("allow_reel_remix")
-          .eq("user_id", reel.user_id)
-          .maybeSingle()
-        if (!cancelled && data) setAuthorAllowsRemix(data.allow_reel_remix !== false)
+        const res = await fetch(`${API_BASE_URL}/api/user-settings/bulk-privacy`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_ids: [reel.user_id], fields: ["allow_reel_remix"] }),
+        })
+        const j = await res.json().catch(() => null)
+        if (!cancelled && res.ok && j && j.success) {
+          const row = j.privacy && j.privacy[reel.user_id]
+          // Absent row = default = allowed
+          setAuthorAllowsRemix(!row || row.allow_reel_remix !== false)
+        }
       } catch {}
     })()
     return () => { cancelled = true }
