@@ -3406,6 +3406,65 @@ export default {
       }
 
 
+      // WAVE-1: drafts routes. user_id always comes from the session, never the client.
+      if (path === "/api/drafts" || path.startsWith("/api/drafts/")) {
+        const me = await getSessionUser(request, env, url);
+        if (!me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors });
+        const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json" } });
+        const cols = "id, kind, payload, preview_url, updated_at, created_at";
+        const draftId = path.startsWith("/api/drafts/") ? path.slice("/api/drafts/".length) : null;
+        if (draftId !== null && !/^[0-9a-fA-F-]{1,36}$/.test(draftId)) return json({ success: false, error: "BAD_ID" }, 400);
+        try {
+          // GET /api/drafts
+          if (!draftId && request.method === "GET") {
+            const r = await queryDatabase(`SELECT ${cols} FROM drafts WHERE user_id = $1::uuid ORDER BY updated_at DESC LIMIT 50`, [me.id]);
+            return json({ success: true, data: r.rows });
+          }
+          // GET /api/drafts/:id
+          if (draftId && request.method === "GET") {
+            const r = await queryDatabase(`SELECT ${cols} FROM drafts WHERE id::text = $1 AND user_id = $2::uuid`, [draftId, me.id]);
+            if (!r.rows[0]) return json({ success: false, error: "NOT_FOUND" }, 404);
+            return json({ success: true, data: r.rows[0] });
+          }
+          // PUT /api/drafts  body: { kind, payload, preview_url }
+          if (!draftId && request.method === "PUT") {
+            const b = await request.json().catch(() => ({}));
+            const kind = typeof b.kind === "string" ? b.kind.trim().slice(0, 32) : "";
+            if (!kind) return json({ success: false, error: "KIND_REQUIRED" }, 400);
+            const payload = JSON.stringify(b.payload ?? {});
+            if (payload.length > 100000) return json({ success: false, error: "PAYLOAD_TOO_LARGE" }, 413);
+            const preview = typeof b.preview_url === "string" ? b.preview_url.slice(0, 2048) : null;
+            const r = await queryDatabase(
+              `WITH upd AS (
+                 UPDATE drafts SET payload = $3::jsonb, preview_url = $4, updated_at = NOW()
+                 WHERE id = (SELECT id FROM drafts WHERE user_id = $1::uuid AND kind = $2 ORDER BY updated_at DESC LIMIT 1)
+                 RETURNING ${cols}
+               ), ins AS (
+                 INSERT INTO drafts (user_id, kind, payload, preview_url, updated_at)
+                 SELECT $1::uuid, $2, $3::jsonb, $4, NOW() WHERE NOT EXISTS (SELECT 1 FROM upd)
+                 RETURNING ${cols}
+               )
+               SELECT * FROM upd UNION ALL SELECT * FROM ins`,
+              [me.id, kind, payload, preview]
+            );
+            return json({ success: true, data: r.rows[0] || null });
+          }
+          // DELETE /api/drafts/:id
+          if (draftId && request.method === "DELETE") {
+            await queryDatabase(`DELETE FROM drafts WHERE id::text = $1 AND user_id = $2::uuid`, [draftId, me.id]);
+            return json({ success: true });
+          }
+          // DELETE /api/drafts?kind=reel
+          if (!draftId && request.method === "DELETE") {
+            const kind = (url.searchParams.get("kind") || "").trim().slice(0, 32);
+            if (!kind) return json({ success: false, error: "KIND_REQUIRED" }, 400);
+            await queryDatabase(`DELETE FROM drafts WHERE user_id = $1::uuid AND kind = $2`, [me.id, kind]);
+            return json({ success: true });
+          }
+          return json({ success: false, error: "METHOD_NOT_ALLOWED" }, 405);
+        } catch (err) { return json({ success: false, error: err.message }, 500); }
+      }
+
       // 20. POST /api/user-settings/init — ensure row exists
       if (path === "/api/user-settings/init" && request.method === "POST") {
         const me = await getSessionUser(request, env, url);

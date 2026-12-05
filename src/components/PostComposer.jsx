@@ -8,7 +8,7 @@ import { loadBlockedIds } from "../lib/blocks"
 import { useAuth } from "../lib/auth"
 import { useSettings } from "../lib/settings.jsx"
 import { tap } from "../lib/haptic"
-import { autosaveDraft, deleteDraftsByKind } from "../lib/drafts"
+import { autosaveDraft, deleteDraftsByKind, getDraft } from "../lib/drafts"
 import TagPicker from "./TagPicker"
 
 const AUDIENCES = [
@@ -133,7 +133,7 @@ export default function PostComposer({ onClose, onDone, onOptimistic, onResolve,
   useEffect(() => {
     if (!resumeDraftId) return
     ;(async () => {
-      const { data } = await supabase.from("drafts").select("payload").eq("id", resumeDraftId).maybeSingle()
+      const data = await getDraft(resumeDraftId).catch(() => null)
       if (data?.payload) {
         setContent(data.payload.content || "")
         setAudience(data.payload.audience || "public")

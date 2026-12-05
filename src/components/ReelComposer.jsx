@@ -6,6 +6,7 @@ import ReelPublishSheet from "./ReelPublishSheet"
 import TagPicker from "./TagPicker"
 import { supabase } from "../lib/supabase"
 import { getReelDraft, clearReelDraft } from "../lib/draftStore"
+import { deleteDraftsByKind } from "../lib/drafts"
 import { useAuth } from "../lib/auth"
 
 const MAX_RECORD_SECONDS = 60
@@ -346,7 +347,7 @@ export default function ReelComposer({ onClose, onDone, remixOf, kind = "reel" }
     if (insErr) { setError(insErr.message); setBusy(false); return }
     // Clear both local + remote drafts
     try { await clearReelDraft() } catch {}
-    try { await supabase.from("drafts").delete().eq("user_id", myId).eq("kind", "reel") } catch {}
+    try { await deleteDraftsByKind(myId, "reel") } catch {}
     setProgress(100); setBusy(false); setStage("capture"); onDone?.()
   }
 
