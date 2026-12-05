@@ -3851,11 +3851,14 @@ export default {
               GROUP BY f2.follower_id
             )
             SELECT p.id, p.display_name, p.username, p.is_verified, p.city,
-                   COALESCE(mc.mutual_count, 0) AS mutual_count
+                   COALESCE(mc.mutual_count, 0) AS mutual_count,
+                 (SELECT pp.storage_path FROM profile_photos pp WHERE pp.user_id = p.id ORDER BY pp.is_primary DESC, pp.display_order ASC LIMIT 1) AS photo_path
             FROM profiles p
             LEFT JOIN mutual_counts mc ON mc.candidate_id = p.id
+          LEFT JOIN user_settings us ON us.user_id = p.id
             WHERE p.id <> $1::uuid
               AND p.is_active = true
+            AND COALESCE(us.discoverable_suggestions, true) = true
               AND p.id NOT IN (SELECT following_id FROM my_follows)
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE (blocker_id = $1::uuid AND blocked_id = p.id) OR (blocker_id = p.id AND blocked_id = $1::uuid))
             ORDER BY COALESCE(mc.mutual_count, 0) DESC, p.created_at DESC

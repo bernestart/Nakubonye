@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { ArrowRight, Check, Users, UserPlus } from "lucide-react"
 import { supabase } from "../lib/supabase"
+import { API_BASE_URL } from "../lib/api"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
@@ -26,56 +27,23 @@ export default function OnboardingSuggestions() {
     ;(async () => {
       setLoading(true)
 
-      // People — use the PYMK RPC we built earlier; fallback to recent active
+      // People — server PYMK (blocks + discoverable_suggestions enforced in worker SQL)
       let list = []
       try {
-        const { data } = await supabase.rpc("get_pymk_profiles", { p_limit: 12 })
-        if (data && data.length > 0) {
-          list = data.map((r) => ({
+        const res = await fetch(API_BASE_URL + "/api/profile/suggested?limit=12")
+        const j = await res.json().catch(() => null)
+        if (res.ok && j && j.success && Array.isArray(j.data)) {
+          list = j.data.map((r) => ({
             id: r.id,
             display_name: r.display_name,
             username: r.username,
             is_verified: r.is_verified,
             city: r.city,
-            _photo: r.primary_photo ? publicPhotoUrl(r.primary_photo) : null,
+            _photo: r.photo_path ? publicPhotoUrl(r.photo_path) : null,
           }))
         }
-      } catch {}
-      if (list.length === 0) {
-        const { data: rawPeople } = await supabase
-          .from("profiles")
-          .select("id, display_name, username, is_verified, city")
-          .eq("is_active", true)
-          .neq("id", myId)
-          .order("last_seen_at", { ascending: false, nullsFirst: false })
-          .limit(24)
-
-        // Filter out people who opted out of suggestions
-        const { data: settingsRows } = await supabase
-          .from("user_settings")
-          .select("user_id, discoverable_suggestions")
-        const optOutSet = new Set(
-          (settingsRows || [])
-            .filter((r) => r.discoverable_suggestions === false)
-            .map((r) => r.user_id)
-        )
-        const data = (rawPeople || []).filter((p) => !optOutSet.has(p.id)).slice(0, 12)
-
-        const ids = data.map((p) => p.id)
-        let photoMap = new Map()
-        if (ids.length > 0) {
-          const { data: ph } = await supabase
-            .from("profile_photos")
-            .select("user_id, storage_path, is_primary, display_order")
-            .in("user_id", ids)
-            .order("is_primary", { ascending: false })
-            .order("display_order", { ascending: true })
-          ;(ph || []).forEach((x) => { if (!photoMap.has(x.user_id)) photoMap.set(x.user_id, x.storage_path) })
-        }
-        list = data.map((r) => ({
-          ...r,
-          _photo: photoMap.get(r.id) ? publicPhotoUrl(photoMap.get(r.id)) : null,
-        }))
+      } catch (e) {
+        console.warn("[onboarding] suggestions failed: " + String((e && e.message) || e).slice(0, 120))
       }
 
       // Communities — top by member count
