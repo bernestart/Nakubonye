@@ -103,18 +103,8 @@ export default function Reels() {
     const muteSet = new Set((muteRes.data || []).map((m) => m.muted_id))
     setMutedIds(muteSet)
     // Load reel-visibility preferences for the authors in this batch
-    const __authorIds = [...new Set((rows || []).map((r) => r.user_id))].filter(Boolean)
-    let __prefsRes = { data: [] }
-    if (__authorIds.length > 0) {
-      try {
-        const { data } = await supabase
-          .from("user_settings")
-          .select("user_id, who_can_see_reels")
-          .in("user_id", __authorIds)
-        __prefsRes = { data }
-      } catch {}
-    }
-    const __prefsMap = new Map((__prefsRes.data || []).map((r) => [r.user_id, r.who_can_see_reels || "everyone"]))
+    // Author reel-visibility is enforced server-side (get_suggested_reels + /api/feed/loadMore).
+    const __prefsMap = new Map()
     const followSet = new Set((followRows || []).map((f) => f.following_id))
     setFollowingIds(followSet)
 
