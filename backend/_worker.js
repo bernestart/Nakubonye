@@ -3782,44 +3782,58 @@ export default {
       }
 
       // 33. PHASE T3: Reel Comments Actions
-      if (path === "/api/reels/comments/action" && request.method === "POST") {
+      // GET /api/reels/comments — paginated root comments with two-reply previews
+      // GET /api/reels/comments/replies — paginated replies for one root comment
+      if (
+        (path === "/api/reels/comments" || path === "/api/reels/comments/replies")
+        && request.method === "GET"
+      ) {
         const me = await getSessionUser(request, env, url);
         const jh = { ...cors, "Content-Type": "application/json" };
-        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
-        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+        const out = (status, obj) =>
+          new Response(JSON.stringify(obj), { status, headers: jh });
+
+        if (!me) {
+          return out(401, { success: false, error: "UNAUTHENTICATED" });
+        }
+
+        const BIGINT_RE = /^[1-9][0-9]{0,18}$/;
+        const ISO_RE = /^\d{4}-\d{2}-\d{2}T/;
 
         try {
-          const b = await request.json().catch(() => ({}));
-          const action = String(b.action || "");
-          const commentId = String(b.id || "");
-          const reelId = String(b.reelId || "");
+          const limit = Math.min(
+            Math.max(parseInt(url.searchParams.get("limit") || "20", 10) || 20, 1),
+            50
+          );
 
-          if (!new Set(["insert", "delete", "soft_delete", "pin", "unpin"]).has(action)) {
-            return out(400, { success: false, error: "INVALID_ACTION" });
-          }
-
-          if (action === "insert") {
-            if (!/^[1-9][0-9]{0,18}$/.test(reelId)) {
-              return out(400, { success: false, error: "INVALID_REEL_ID" });
-            }
-
-            const content = typeof b.content === "string" ? b.content.trim() : "";
-            if (!content || content.length > 2000) {
-              return out(400, { success: false, error: "INVALID_CONTENT" });
-            }
-
-            const visible = await queryDatabase(`
-              SELECT r.user_id
+          // Shared reel visibility and comment-permission check.
+          const loadVisibleReel = async (reelId) => {
+            return queryDatabase(`
+              SELECT
+                r.user_id,
+                COALESCE(r.allow_comments, true) AS allow_comments,
+                public.can_comment($2::uuid, r.user_id) AS owner_allows_comment
               FROM reels r
               LEFT JOIN user_settings us ON us.user_id = r.user_id
               WHERE r.id = $1::bigint
                 AND r.is_active = true
-                AND COALESCE(r.allow_comments, true) = true
                 AND NOT EXISTS (
                   SELECT 1
-                  FROM blocks bl
-                  WHERE (bl.blocker_id = $2::uuid AND bl.blocked_id = r.user_id)
-                     OR (bl.blocker_id = r.user_id AND bl.blocked_id = $2::uuid)
+                  FROM blocks b
+                  WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id)
+                     OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM user_mutes um
+                  WHERE um.muter_id = $2::uuid
+                    AND um.muted_id = r.user_id
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM reel_hides rh
+                  WHERE rh.user_id = $2::uuid
+                    AND rh.reel_id = r.id
                 )
                 AND (
                   r.user_id = $2::uuid
@@ -3831,8 +3845,10 @@ export default {
                         AND EXISTS (
                           SELECT 1
                           FROM matches m
-                          WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
-                             OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                          WHERE
+                            (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                            OR
+                            (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
                         )
                       )
                     )
@@ -3843,8 +3859,10 @@ export default {
                         AND EXISTS (
                           SELECT 1
                           FROM matches m
-                          WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
-                             OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
+                          WHERE
+                            (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                            OR
+                            (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)
                         )
                       )
                       OR (
@@ -3870,65 +3888,684 @@ export default {
                 )
               LIMIT 1
             `, [reelId, me.id]);
+          };
 
-            if (!visible.rows.length) {
+          const shapeComment = (c) => ({
+            id: String(c.id),
+            reel_id: String(c.reel_id),
+            user_id: String(c.user_id),
+            content: c.content,
+            reply_to_id: c.reply_to_id ? String(c.reply_to_id) : null,
+            created_at: c.created_at,
+            edited_at: c.edited_at,
+            pinned_at: c.pinned_at,
+            author: {
+              id: String(c.user_id),
+              display_name: c.display_name,
+              username: c.username,
+              is_verified: c.is_verified,
+            },
+            author_photo: c.author_photo || null,
+            reaction_counts: c.reaction_counts || {},
+            my_reaction: c.my_reaction || null,
+          });
+
+          // -----------------------------------------------------------------
+          // Root comments page
+          // Cursor: p|pinned_at|created_at|id or u||created_at|id
+          // -----------------------------------------------------------------
+          if (path === "/api/reels/comments") {
+            const reelId = String(url.searchParams.get("reelId") || "");
+            if (!BIGINT_RE.test(reelId)) {
+              return out(400, { success: false, error: "INVALID_REEL_ID" });
+            }
+
+            const cursor = String(url.searchParams.get("cursor") || "");
+            const asOfRaw =
+              url.searchParams.get("as_of") || new Date().toISOString();
+
+            if (!ISO_RE.test(asOfRaw)) {
+              return out(400, { success: false, error: "INVALID_AS_OF" });
+            }
+
+            let cursorPinned = null;
+            let cursorCreated = null;
+            let cursorId = null;
+
+            if (cursor) {
+              const parts = cursor.split("|");
+              const validPinned =
+                parts.length === 4
+                && (parts[0] === "p" || parts[0] === "u")
+                && (parts[0] === "u" || ISO_RE.test(parts[1]))
+                && ISO_RE.test(parts[2])
+                && BIGINT_RE.test(parts[3]);
+
+              if (!validPinned) {
+                return out(400, { success: false, error: "INVALID_CURSOR" });
+              }
+
+              cursorPinned = parts[0] === "p" ? parts[1] : null;
+              cursorCreated = parts[2];
+              cursorId = parts[3];
+            }
+
+            const reelR = await loadVisibleReel(reelId);
+            if (!reelR.rows.length) {
               return out(404, { success: false, error: "REEL_NOT_FOUND" });
             }
 
-            const inserted = await queryDatabase(
-              `INSERT INTO reel_comments (reel_id, user_id, content)
-               VALUES ($1::bigint, $2::uuid, $3)
-               RETURNING id, reel_id, user_id, content, created_at`,
-              [reelId, me.id, content]
-            );
+            const reel = reelR.rows[0];
+            const ownerId = String(reel.user_id);
+            const canComment =
+              ownerId === String(me.id)
+              || (
+                reel.allow_comments === true
+                && reel.owner_allows_comment === true
+              );
+
+            const rootR = await queryDatabase(`
+              SELECT
+                c.id::text AS id,
+                c.reel_id::text AS reel_id,
+                c.user_id::text AS user_id,
+                c.content,
+                c.reply_to_id::text AS reply_to_id,
+                c.created_at,
+                c.edited_at,
+                c.pinned_at,
+                p.display_name,
+                p.username,
+                p.is_verified,
+                pp.storage_path AS author_photo,
+                COALESCE(rx.summary, '{}'::jsonb) AS reaction_counts,
+                myrx.reaction AS my_reaction
+              FROM reel_comments c
+              JOIN profiles p ON p.id = c.user_id
+              LEFT JOIN LATERAL (
+                SELECT storage_path
+                FROM profile_photos
+                WHERE profile_photos.user_id = c.user_id
+                ORDER BY is_primary DESC, display_order ASC
+                LIMIT 1
+              ) pp ON true
+              LEFT JOIN LATERAL (
+                SELECT jsonb_object_agg(x.reaction, x.n) AS summary
+                FROM (
+                  SELECT reaction, COUNT(*)::int AS n
+                  FROM reel_comment_reactions
+                  WHERE comment_id = c.id
+                  GROUP BY reaction
+                ) x
+              ) rx ON true
+              LEFT JOIN reel_comment_reactions myrx
+                ON myrx.comment_id = c.id
+               AND myrx.user_id = $2::uuid
+              WHERE c.reel_id = $1::bigint
+                AND c.deleted_at IS NULL
+                AND c.reply_to_id IS NULL
+                AND c.created_at <= $7::timestamptz
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM blocks b
+                  WHERE (b.blocker_id = $2::uuid AND b.blocked_id = c.user_id)
+                     OR (b.blocker_id = c.user_id AND b.blocked_id = $2::uuid)
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM user_mutes um
+                  WHERE um.muter_id = $2::uuid
+                    AND um.muted_id = c.user_id
+                )
+                AND (
+                  $4::timestamptz IS NULL
+                  OR (
+                    $3::timestamptz IS NOT NULL
+                    AND (
+                      c.pinned_at IS NULL
+                      OR c.pinned_at < $3::timestamptz
+                      OR (
+                        c.pinned_at = $3::timestamptz
+                        AND (c.created_at, c.id) >
+                            ($4::timestamptz, $5::bigint)
+                      )
+                    )
+                  )
+                  OR (
+                    $3::timestamptz IS NULL
+                    AND c.pinned_at IS NULL
+                    AND (c.created_at, c.id) >
+                        ($4::timestamptz, $5::bigint)
+                  )
+                )
+              ORDER BY
+                c.pinned_at DESC NULLS LAST,
+                c.created_at ASC,
+                c.id ASC
+              LIMIT $6::int
+            `, [
+              reelId,
+              me.id,
+              cursorPinned,
+              cursorCreated,
+              cursorId,
+              limit + 1,
+              asOfRaw,
+            ]);
+
+            const rootRows = rootR.rows || [];
+            const pageRows = rootRows.slice(0, limit);
+            const hasMore = rootRows.length > limit;
+            const rootIds = pageRows.map((r) => String(r.id));
+
+            // Two bounded reply previews per visible root, with total reply count.
+            let previews = [];
+            if (rootIds.length) {
+              const previewR = await queryDatabase(`
+                WITH ranked AS (
+                  SELECT
+                    c.id::text AS id,
+                    c.reel_id::text AS reel_id,
+                    c.user_id::text AS user_id,
+                    c.content,
+                    c.reply_to_id::text AS reply_to_id,
+                    c.created_at,
+                    c.edited_at,
+                    c.pinned_at,
+                    p.display_name,
+                    p.username,
+                    p.is_verified,
+                    pp.storage_path AS author_photo,
+                    COALESCE(rx.summary, '{}'::jsonb) AS reaction_counts,
+                    myrx.reaction AS my_reaction,
+                    COUNT(*) OVER (
+                      PARTITION BY c.reply_to_id
+                    )::int AS reply_count,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY c.reply_to_id
+                      ORDER BY c.created_at ASC, c.id ASC
+                    ) AS rn
+                  FROM reel_comments c
+                  JOIN profiles p ON p.id = c.user_id
+                  LEFT JOIN LATERAL (
+                    SELECT storage_path
+                    FROM profile_photos
+                    WHERE profile_photos.user_id = c.user_id
+                    ORDER BY is_primary DESC, display_order ASC
+                    LIMIT 1
+                  ) pp ON true
+                  LEFT JOIN LATERAL (
+                    SELECT jsonb_object_agg(x.reaction, x.n) AS summary
+                    FROM (
+                      SELECT reaction, COUNT(*)::int AS n
+                      FROM reel_comment_reactions
+                      WHERE comment_id = c.id
+                      GROUP BY reaction
+                    ) x
+                  ) rx ON true
+                  LEFT JOIN reel_comment_reactions myrx
+                    ON myrx.comment_id = c.id
+                   AND myrx.user_id = $2::uuid
+                  WHERE c.reply_to_id = ANY($1::bigint[])
+                    AND c.deleted_at IS NULL
+                    AND NOT EXISTS (
+                      SELECT 1
+                      FROM blocks b
+                      WHERE
+                        (b.blocker_id = $2::uuid AND b.blocked_id = c.user_id)
+                        OR
+                        (b.blocker_id = c.user_id AND b.blocked_id = $2::uuid)
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1
+                      FROM user_mutes um
+                      WHERE um.muter_id = $2::uuid
+                        AND um.muted_id = c.user_id
+                    )
+                )
+                SELECT *
+                FROM ranked
+                WHERE rn <= 2
+                ORDER BY reply_to_id::bigint, created_at ASC, id::bigint ASC
+              `, [rootIds, me.id]);
+
+              previews = previewR.rows || [];
+            }
+
+            const repliesByRoot = {};
+            const replyCounts = {};
+
+            for (const reply of previews) {
+              const rootId = String(reply.reply_to_id);
+              if (!repliesByRoot[rootId]) repliesByRoot[rootId] = [];
+              repliesByRoot[rootId].push(shapeComment(reply));
+              replyCounts[rootId] = Number(reply.reply_count) || 0;
+            }
+
+            const comments = pageRows.map((row) => ({
+              ...shapeComment(row),
+              reply_count: replyCounts[String(row.id)] || 0,
+              reply_preview: repliesByRoot[String(row.id)] || [],
+            }));
+
+            let nextCursor = null;
+            if (hasMore && pageRows.length) {
+              const last = pageRows[pageRows.length - 1];
+              nextCursor = [
+                last.pinned_at ? "p" : "u",
+                last.pinned_at
+                  ? new Date(last.pinned_at).toISOString()
+                  : "",
+                new Date(last.created_at).toISOString(),
+                String(last.id),
+              ].join("|");
+            }
+
+            return out(200, {
+              success: true,
+              reel_owner_id: ownerId,
+              can_comment: canComment,
+              can_comment_reason: canComment
+                ? ""
+                : (
+                    reel.allow_comments === false
+                      ? "Comments are turned off"
+                      : "You can't comment here"
+                  ),
+              comments,
+              cursor: nextCursor,
+              as_of: asOfRaw,
+              has_more: hasMore,
+            });
+          }
+
+          // -----------------------------------------------------------------
+          // Replies page
+          // Cursor: created_at|id
+          // -----------------------------------------------------------------
+          const commentId = String(
+            url.searchParams.get("commentId") || ""
+          );
+
+          if (!BIGINT_RE.test(commentId)) {
+            return out(400, {
+              success: false,
+              error: "INVALID_COMMENT_ID",
+            });
+          }
+
+          const parentR = await queryDatabase(`
+            SELECT c.reel_id
+            FROM reel_comments c
+            WHERE c.id = $1::bigint
+              AND c.deleted_at IS NULL
+              AND c.reply_to_id IS NULL
+            LIMIT 1
+          `, [commentId]);
+
+          if (!parentR.rows.length) {
+            return out(404, {
+              success: false,
+              error: "COMMENT_NOT_FOUND",
+            });
+          }
+
+          const reelId = String(parentR.rows[0].reel_id);
+          const reelR = await loadVisibleReel(reelId);
+
+          if (!reelR.rows.length) {
+            return out(404, {
+              success: false,
+              error: "REEL_NOT_FOUND",
+            });
+          }
+
+          const cursor = String(
+            url.searchParams.get("cursor") || ""
+          );
+
+          let cursorCreated = null;
+          let cursorId = null;
+
+          if (cursor) {
+            const parts = cursor.split("|");
+
+            if (
+              parts.length !== 2
+              || !ISO_RE.test(parts[0])
+              || !BIGINT_RE.test(parts[1])
+            ) {
+              return out(400, {
+                success: false,
+                error: "INVALID_CURSOR",
+              });
+            }
+
+            cursorCreated = parts[0];
+            cursorId = parts[1];
+          }
+
+          const replyR = await queryDatabase(`
+            SELECT
+              c.id::text AS id,
+              c.reel_id::text AS reel_id,
+              c.user_id::text AS user_id,
+              c.content,
+              c.reply_to_id::text AS reply_to_id,
+              c.created_at,
+              c.edited_at,
+              c.pinned_at,
+              p.display_name,
+              p.username,
+              p.is_verified,
+              pp.storage_path AS author_photo,
+              COALESCE(rx.summary, '{}'::jsonb) AS reaction_counts,
+              myrx.reaction AS my_reaction
+            FROM reel_comments c
+            JOIN profiles p ON p.id = c.user_id
+            LEFT JOIN LATERAL (
+              SELECT storage_path
+              FROM profile_photos
+              WHERE profile_photos.user_id = c.user_id
+              ORDER BY is_primary DESC, display_order ASC
+              LIMIT 1
+            ) pp ON true
+            LEFT JOIN LATERAL (
+              SELECT jsonb_object_agg(x.reaction, x.n) AS summary
+              FROM (
+                SELECT reaction, COUNT(*)::int AS n
+                FROM reel_comment_reactions
+                WHERE comment_id = c.id
+                GROUP BY reaction
+              ) x
+            ) rx ON true
+            LEFT JOIN reel_comment_reactions myrx
+              ON myrx.comment_id = c.id
+             AND myrx.user_id = $2::uuid
+            WHERE c.reply_to_id = $1::bigint
+              AND c.deleted_at IS NULL
+              AND (
+                $3::timestamptz IS NULL
+                OR (c.created_at, c.id) >
+                   ($3::timestamptz, $4::bigint)
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM blocks b
+                WHERE (b.blocker_id = $2::uuid AND b.blocked_id = c.user_id)
+                   OR (b.blocker_id = c.user_id AND b.blocked_id = $2::uuid)
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM user_mutes um
+                WHERE um.muter_id = $2::uuid
+                  AND um.muted_id = c.user_id
+              )
+            ORDER BY c.created_at ASC, c.id ASC
+            LIMIT $5::int
+          `, [
+            commentId,
+            me.id,
+            cursorCreated,
+            cursorId,
+            limit + 1,
+          ]);
+
+          const replyRows = replyR.rows || [];
+          const pageRows = replyRows.slice(0, limit);
+          const hasMore = replyRows.length > limit;
+
+          let nextCursor = null;
+          if (hasMore && pageRows.length) {
+            const last = pageRows[pageRows.length - 1];
+            nextCursor =
+              new Date(last.created_at).toISOString()
+              + "|"
+              + String(last.id);
+          }
+
+          return out(200, {
+            success: true,
+            comment_id: commentId,
+            replies: pageRows.map(shapeComment),
+            cursor: nextCursor,
+            has_more: hasMore,
+          });
+        } catch (err) {
+          console.error(
+            "[reels/comments:get] "
+            + String((err && err.message) || "").slice(0, 200)
+          );
+
+          return out(500, {
+            success: false,
+            error: "REEL_COMMENTS_LOAD_FAILED",
+          });
+        }
+      }
+
+      if (path === "/api/reels/comments/action" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        const BIGINT_RE = /^[1-9][0-9]{0,18}$/;
+        const MAX_LEN = 500;
+
+        try {
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const ACTIONS = new Set(["insert", "edit", "delete", "soft_delete", "pin", "unpin"]);
+          if (!ACTIONS.has(action)) return out(400, { success: false, error: "INVALID_ACTION" });
+
+          // ---------------------------------------------------------------
+          // INSERT (top-level comment or reply)
+          // ---------------------------------------------------------------
+          if (action === "insert") {
+            const reelId = String(b.reelId || "");
+            if (!BIGINT_RE.test(reelId)) return out(400, { success: false, error: "INVALID_REEL_ID" });
+
+            const content = typeof b.content === "string" ? b.content.trim() : "";
+            if (!content || content.length > MAX_LEN) return out(400, { success: false, error: "INVALID_CONTENT" });
+
+            const replyRaw = b.replyToId == null || b.replyToId === "" ? "" : String(b.replyToId);
+            if (replyRaw && !BIGINT_RE.test(replyRaw)) return out(400, { success: false, error: "INVALID_REPLY_ID" });
+
+            const reelR = await queryDatabase(`
+              SELECT
+                r.user_id,
+                COALESCE(r.allow_comments, true) AS allow_comments,
+                public.can_comment($2::uuid, r.user_id) AS owner_allows_comment
+              FROM reels r
+              LEFT JOIN user_settings us ON us.user_id = r.user_id
+              WHERE r.id = $1::bigint
+                AND r.is_active = true
+                AND NOT EXISTS (
+                  SELECT 1 FROM blocks bl
+                  WHERE (bl.blocker_id = $2::uuid AND bl.blocked_id = r.user_id)
+                     OR (bl.blocker_id = r.user_id AND bl.blocked_id = $2::uuid)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM user_mutes um
+                  WHERE um.muter_id = $2::uuid
+                    AND um.muted_id = r.user_id
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM reel_hides rh
+                  WHERE rh.user_id = $2::uuid
+                    AND rh.reel_id = r.id
+                )
+                AND (
+                  r.user_id = $2::uuid
+                  OR (
+                    (
+                      COALESCE(r.audience, 'public') = 'public'
+                      OR (r.audience = 'matches' AND EXISTS (
+                        SELECT 1 FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
+                    )
+                    AND (
+                      COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                      OR (us.who_can_see_reels = 'matches' AND EXISTS (
+                        SELECT 1 FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
+                      OR (us.who_can_see_reels = 'following' AND EXISTS (
+                        SELECT 1 FROM follows f
+                        WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid))
+                      OR (us.who_can_see_reels = 'followers' AND EXISTS (
+                        SELECT 1 FROM follows f
+                        WHERE f.follower_id = $2::uuid AND f.following_id = r.user_id))
+                    )
+                  )
+                )
+              LIMIT 1
+            `, [reelId, me.id]);
+
+            if (!reelR.rows.length) return out(404, { success: false, error: "REEL_NOT_FOUND" });
+
+            const reel = reelR.rows[0];
+            const ownerId = String(reel.user_id);
+            const isOwner = ownerId === String(me.id);
+
+            if (!isOwner && reel.allow_comments !== true) {
+              return out(403, { success: false, error: "COMMENTS_OFF", reason: "Comments are turned off" });
+            }
+            if (!isOwner && reel.owner_allows_comment !== true) {
+              return out(403, { success: false, error: "COMMENT_NOT_ALLOWED", reason: "You can't comment here" });
+            }
+
+            // Replies: single-level threads. A reply to a reply attaches to the root.
+            let rootId = null;
+            if (replyRaw) {
+              const parentR = await queryDatabase(`
+                SELECT c.id::text AS id, c.reply_to_id::text AS reply_to_id
+                FROM reel_comments c
+                WHERE c.id = $1::bigint
+                  AND c.reel_id = $2::bigint
+                  AND c.deleted_at IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM blocks bl
+                    WHERE (bl.blocker_id = $3::uuid AND bl.blocked_id = c.user_id)
+                       OR (bl.blocker_id = c.user_id AND bl.blocked_id = $3::uuid)
+                  )
+                LIMIT 1
+              `, [replyRaw, reelId, me.id]);
+
+              if (!parentR.rows.length) return out(404, { success: false, error: "PARENT_NOT_FOUND" });
+              rootId = parentR.rows[0].reply_to_id || parentR.rows[0].id;
+            }
+
+            const inserted = await queryDatabase(`
+              INSERT INTO reel_comments (reel_id, user_id, content, reply_to_id)
+              VALUES ($1::bigint, $2::uuid, $3, $4::bigint)
+              RETURNING id::text AS id, reel_id::text AS reel_id, user_id::text AS user_id,
+                        content, reply_to_id::text AS reply_to_id, created_at, edited_at, pinned_at
+            `, [reelId, me.id, content, rootId]);
+
+            // Notify the reel owner. Contract: type reel_comment, ref_id = reel id, ref_type reel.
+            if (!isOwner) {
+              await queryDatabase(`
+                INSERT INTO notifications (user_id, actor_id, type, ref_id, ref_type, body)
+                VALUES ($1::uuid, $2::uuid, 'reel_comment', $3, 'reel', 'commented on your reel')
+              `, [ownerId, me.id, reelId]).catch((e) => {
+                console.warn("[reels/comments/action] notify failed: " + String((e && e.message) || "").slice(0, 120));
+              });
+            }
+
             return out(200, { success: true, data: inserted.rows[0] || null });
           }
 
-          if (!/^[1-9][0-9]{0,18}$/.test(commentId)) {
-            return out(400, { success: false, error: "INVALID_COMMENT_ID" });
+          // All remaining actions target an existing comment.
+          const commentId = String(b.id || "");
+          if (!BIGINT_RE.test(commentId)) return out(400, { success: false, error: "INVALID_COMMENT_ID" });
+
+          // ---------------------------------------------------------------
+          // EDIT (author only)
+          // ---------------------------------------------------------------
+          if (action === "edit") {
+            const content = typeof b.content === "string" ? b.content.trim() : "";
+            if (!content || content.length > MAX_LEN) return out(400, { success: false, error: "INVALID_CONTENT" });
+
+            const edited = await queryDatabase(`
+              UPDATE reel_comments
+              SET content = $3, edited_at = NOW()
+              WHERE id = $1::bigint AND user_id = $2::uuid AND deleted_at IS NULL
+              RETURNING id::text AS id, content, edited_at
+            `, [commentId, me.id, content]);
+
+            if (!edited.rows.length) return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            return out(200, { success: true, data: edited.rows[0] });
           }
 
-          if (action === "delete") {
-            const deleted = await queryDatabase(
-              `DELETE FROM reel_comments
-               WHERE id = $1::bigint AND user_id = $2::uuid
-               RETURNING id`,
-              [commentId, me.id]
+          // ---------------------------------------------------------------
+          // DELETE / SOFT_DELETE (comment author or reel owner)
+          // Soft delete keeps reply threads intact and clears any pin.
+          // ---------------------------------------------------------------
+          if (action === "delete" || action === "soft_delete") {
+            const changed = await queryDatabase(`
+              UPDATE reel_comments rc
+              SET deleted_at = NOW(), content = '', pinned_at = NULL
+              WHERE rc.id = $1::bigint
+                AND rc.deleted_at IS NULL
+                AND (
+                  rc.user_id = $2::uuid
+                  OR EXISTS (SELECT 1 FROM reels r WHERE r.id = rc.reel_id AND r.user_id = $2::uuid)
+                )
+              RETURNING rc.id
+            `, [commentId, me.id]);
+
+            if (!changed.rows.length) return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            return out(200, { success: true });
+          }
+
+          // ---------------------------------------------------------------
+          // PIN / UNPIN (reel owner only, root comments only, one pin per reel)
+          // ---------------------------------------------------------------
+          const targetR = await queryDatabase(`
+            SELECT rc.reel_id::text AS reel_id
+            FROM reel_comments rc
+            JOIN reels r ON r.id = rc.reel_id
+            WHERE rc.id = $1::bigint
+              AND rc.deleted_at IS NULL
+              AND rc.reply_to_id IS NULL
+              AND r.user_id = $2::uuid
+            LIMIT 1
+          `, [commentId, me.id]);
+
+          if (!targetR.rows.length) return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+          const targetReelId = targetR.rows[0].reel_id;
+
+          if (action === "unpin") {
+            await queryDatabase(
+              `UPDATE reel_comments SET pinned_at = NULL WHERE id = $1::bigint`,
+              [commentId]
             );
-            if (!deleted.rows.length) {
-              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            return out(200, { success: true });
+          }
+
+          // pin: clear other pins on this reel, then pin the target.
+          // The unique index reel_comments_one_pin_idx guarantees at most one pin
+          // even if two requests race; the loser gets 409 and can retry.
+          await queryDatabase(`
+            UPDATE reel_comments
+            SET pinned_at = NULL
+            WHERE reel_id = $1::bigint AND pinned_at IS NOT NULL AND id <> $2::bigint
+          `, [targetReelId, commentId]);
+
+          try {
+            await queryDatabase(`
+              UPDATE reel_comments
+              SET pinned_at = NOW()
+              WHERE id = $1::bigint AND deleted_at IS NULL
+            `, [commentId]);
+          } catch (e) {
+            if (e && String(e.code || "") === "23505") {
+              return out(409, { success: false, error: "PIN_CONFLICT" });
             }
-          } else if (action === "soft_delete") {
-            // Reel owner may moderate comments on their reel.
-            const changed = await queryDatabase(
-              `UPDATE reel_comments rc
-               SET deleted_at = NOW(), content = ''
-               WHERE rc.id = $1::bigint
-                 AND EXISTS (
-                   SELECT 1 FROM reels r
-                   WHERE r.id = rc.reel_id AND r.user_id = $2::uuid
-                 )
-               RETURNING rc.id`,
-              [commentId, me.id]
-            );
-            if (!changed.rows.length) {
-              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
-            }
-          } else if (action === "pin" || action === "unpin") {
-            const changed = await queryDatabase(
-              `UPDATE reel_comments rc
-               SET pinned_at = CASE WHEN $3::boolean THEN NOW() ELSE NULL END
-               WHERE rc.id = $1::bigint
-                 AND EXISTS (
-                   SELECT 1 FROM reels r
-                   WHERE r.id = rc.reel_id AND r.user_id = $2::uuid
-                 )
-               RETURNING rc.id`,
-              [commentId, me.id, action === "pin"]
-            );
-            if (!changed.rows.length) {
-              return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
-            }
+            throw e;
           }
 
           return out(200, { success: true });

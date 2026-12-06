@@ -1,34 +1,46 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { X, Send, Trash2, Heart, Pencil, CornerDownRight, Pin } from "lucide-react"
 import VerifiedBadge from "./VerifiedBadge"
-import { supabase } from "../lib/supabase"
-import { loadBlockedIds } from "../lib/blocks"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
+import { API_BASE_URL } from "../lib/api"
 
 export default function ReelComments({ reelId, onClose, onCountChange, initialCommentId = null }) {
   const { session } = useAuth()
   const myId = session?.user?.id
+
+  // Root comments and pagination
   const [comments, setComments] = useState([])
+  const [cursor, setCursor] = useState(null)
+  const [asOf, setAsOf] = useState(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+
+  // Per-comment reply expansion: Map<rootId, { rows, cursor, hasMore, loading }>
+  const [replyState, setReplyState] = useState(new Map())
+
+  // Reel meta
   const [reelOwnerId, setReelOwnerId] = useState(null)
+  const [canComment, setCanComment] = useState(true)
+  const [canCommentReason, setCanCommentReason] = useState("")
+
+  // Profile / photo maps
   const [profiles, setProfiles] = useState(new Map())
   const [photos, setPhotos] = useState(new Map())
-  const [reactions, setReactions] = useState(new Map())
+
+  // Input state
   const [text, setText] = useState("")
   const [mentionResults, setMentionResults] = useState([])
   const [mentionQuery, setMentionQuery] = useState(null)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [canComment, setCanComment] = useState(true)
-  const [canCommentReason, setCanCommentReason] = useState('')
   const [replyingTo, setReplyingTo] = useState(null)
   const [editingId, setEditingId] = useState(null)
   const [editText, setEditText] = useState("")
   const [pickerFor, setPickerFor] = useState(null)
   const listRef = useRef(null)
   const onCountChangeRef = useRef(onCountChange)
-
   useEffect(() => { onCountChangeRef.current = onCountChange }, [onCountChange])
 
   // Deep-link: scroll to + highlight the target comment
@@ -45,267 +57,287 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
     return () => clearTimeout(t)
   }, [initialCommentId, loading, comments.length])
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    const [commentRes, muteRes] = await Promise.all([
-      supabase
-        .from("reel_comments")
-        .select("id, user_id, content, created_at, reply_to_id, edited_at, deleted_at, pinned_at")
-        .eq("reel_id", reelId)
-        .order("created_at", { ascending: true })
-        .limit(300),
-      supabase.from("user_mutes").select("muted_id").eq("muter_id", myId),
-    ])
-
-    const muteSet = new Set((muteRes.data || []).map((m) => m.muted_id))
-    const rows = (commentRes.data || []).filter((c) => !muteSet.has(c.user_id))
-
-    const list = (rows || []).slice().sort((a, b) => {
-      if (a.pinned_at && !b.pinned_at) return -1
-      if (b.pinned_at && !a.pinned_at) return 1
-      return new Date(a.created_at) - new Date(b.created_at)
+  // Merge author data from a list of comment rows into profile/photo maps
+  const mergeAuthors = useCallback((rows) => {
+    setProfiles((prev) => {
+      const next = new Map(prev)
+      for (const c of rows) {
+        if (c.author && !next.has(c.user_id)) next.set(c.user_id, c.author)
+      }
+      return next
     })
-    setComments(list)
-    onCountChangeRef.current?.(list.filter((c) => !c.deleted_at).length)
+    setPhotos((prev) => {
+      const next = new Map(prev)
+      for (const c of rows) {
+        if (c.author_photo && !next.has(c.user_id)) next.set(c.user_id, c.author_photo)
+      }
+      return next
+    })
+  }, [])
 
-    const ids = [...new Set(list.map((c) => c.user_id))]
-    if (ids.length > 0) {
-      const { data: profs } = await supabase
-        .from("profiles")
-        .select("id, display_name, username, is_verified")
-        .in("id", ids)
-      setProfiles(new Map((profs || []).map((p) => [p.id, p])))
+  const load = useCallback(async () => {
+    if (!reelId) return
+    setLoading(true)
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/reels/comments?reelId=${reelId}&limit=20`
+      )
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j?.success) throw new Error(j?.error || "HTTP " + res.status)
 
-      const { data: ph } = await supabase
-        .from("profile_photos")
-        .select("user_id, storage_path, is_primary, display_order")
-        .in("user_id", ids)
-        .order("is_primary", { ascending: false })
-        .order("display_order", { ascending: true })
-      const pm = new Map()
-      ;(ph || []).forEach((p) => { if (!pm.has(p.user_id)) pm.set(p.user_id, p.storage_path) })
-      setPhotos(pm)
+      setReelOwnerId(j.reel_owner_id || null)
+      setCanComment(!!j.can_comment)
+      setCanCommentReason(j.can_comment_reason || "")
+      setComments(j.comments || [])
+      setCursor(j.cursor || null)
+      setAsOf(j.as_of || null)
+      setHasMore(!!j.has_more)
+      setReplyState(new Map())
+      mergeAuthors(j.comments || [])
+
+      // Merge reply-preview authors too
+      const allPreviews = (j.comments || []).flatMap((c) => c.reply_preview || [])
+      mergeAuthors(allPreviews)
+
+      onCountChangeRef.current?.((j.comments || []).length)
+    } catch (e) {
+      console.warn("[ReelComments] load failed:", String(e?.message || e).slice(0, 120))
+    } finally {
+      setLoading(false)
     }
+  }, [reelId, mergeAuthors])
 
-    const commentIds = list.map((c) => c.id)
-    if (commentIds.length > 0) {
-      const { data: reacts } = await supabase
-        .from("reel_comment_reactions")
-        .select("comment_id, user_id, reaction")
-        .in("comment_id", commentIds)
-      const rmap = new Map()
-      ;(reacts || []).forEach((r) => {
-        if (!rmap.has(r.comment_id)) rmap.set(r.comment_id, new Map())
-        rmap.get(r.comment_id).set(r.user_id, r.reaction)
+  const loadMore = useCallback(async () => {
+    if (!reelId || !hasMore || !cursor || !asOf || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const params = new URLSearchParams({ reelId, limit: "20", cursor, as_of: asOf })
+      const res = await fetch(`${API_BASE_URL}/api/reels/comments?${params}`)
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j?.success) throw new Error(j?.error || "HTTP " + res.status)
+
+      setComments((prev) => {
+        const seen = new Set(prev.map((c) => c.id))
+        return [...prev, ...(j.comments || []).filter((c) => !seen.has(c.id))]
       })
-      setReactions(rmap)
-    } else {
-      setReactions(new Map())
+      setCursor(j.cursor || null)
+      setHasMore(!!j.has_more)
+      mergeAuthors(j.comments || [])
+      const allPreviews = (j.comments || []).flatMap((c) => c.reply_preview || [])
+      mergeAuthors(allPreviews)
+    } catch (e) {
+      console.warn("[ReelComments] loadMore failed:", String(e?.message || e).slice(0, 120))
+    } finally {
+      setLoadingMore(false)
     }
+  }, [reelId, hasMore, cursor, asOf, loadingMore, mergeAuthors])
 
-    setLoading(false)
-  }, [reelId])
+  const loadReplies = useCallback(async (commentId) => {
+    setReplyState((prev) => {
+      const next = new Map(prev)
+      const cur = next.get(commentId) || {}
+      next.set(commentId, { ...cur, loading: true })
+      return next
+    })
+    try {
+      const existing = replyState.get(commentId)
+      const params = new URLSearchParams({ commentId, limit: "20" })
+      if (existing?.cursor) params.set("cursor", existing.cursor)
+      const res = await fetch(`${API_BASE_URL}/api/reels/comments/replies?${params}`)
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j?.success) throw new Error(j?.error || "HTTP " + res.status)
+
+      mergeAuthors(j.replies || [])
+      setReplyState((prev) => {
+        const next = new Map(prev)
+        const cur = next.get(commentId) || {}
+        const rows = cur.rows || []
+        const seen = new Set(rows.map((r) => r.id))
+        next.set(commentId, {
+          rows: [...rows, ...(j.replies || []).filter((r) => !seen.has(r.id))],
+          cursor: j.cursor || null,
+          hasMore: !!j.has_more,
+          loading: false,
+        })
+        return next
+      })
+    } catch (e) {
+      console.warn("[ReelComments] loadReplies failed:", String(e?.message || e).slice(0, 120))
+      setReplyState((prev) => {
+        const next = new Map(prev)
+        const cur = next.get(commentId) || {}
+        next.set(commentId, { ...cur, loading: false })
+        return next
+      })
+    }
+  }, [replyState, mergeAuthors])
 
   useEffect(() => { load() }, [load])
 
+  // @mention autocomplete
   useEffect(() => {
-    if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight
-  }, [comments.length])
-
-  useEffect(() => {
-    const t = text || ""
-    const m = t.match(/@([a-z0-9_]{0,20})$/i)
-    if (!m) { setMentionQuery(null); setMentionResults([]); return }
-    const q = m[1].toLowerCase()
-    setMentionQuery(q)
-    const timer = setTimeout(async () => {
+    if (!mentionQuery || mentionQuery.length < 1) { setMentionResults([]); return }
+    const tid = setTimeout(async () => {
       try {
-        let query = supabase.from("profiles").select("id, display_name, username, is_verified").limit(8)
-        if (q.length >= 1) query = query.or(`username.ilike.${q}%,display_name.ilike.${q}%`)
-        if (myId) query = query.neq("id", myId)
-        query = query.limit(16)
-        const { data } = await query
-        const blocked = await loadBlockedIds(myId)
-        setMentionResults((data || []).filter((u) => !blocked.has(u.id)).slice(0, 8))
-      } catch (e) { console.warn("mention lookup failed", e) }
-    }, 200)
-    return () => clearTimeout(timer)
-  }, [text, myId])
+        const res = await fetch(
+          `${API_BASE_URL}/api/profiles/mentions?q=${encodeURIComponent(mentionQuery)}`
+        )
+        const j = await res.json().catch(() => null)
+        if (j?.success) setMentionResults(j.data || [])
+      } catch {}
+    }, 220)
+    return () => clearTimeout(tid)
+  }, [mentionQuery])
+
+  function handleTextChange(e) {
+    const val = e.target.value.slice(0, 500)
+    setText(val)
+    const m = val.match(/@([a-z0-9_]{0,20})$/i)
+    if (m) { setMentionQuery(m[1]) } else { setMentionQuery(null); setMentionResults([]) }
+  }
 
   async function submit() {
-    if (!canComment) return
-    const body = text.trim()
-    if (!body || !myId || busy) return
-    setBusy(true); tap("light")
-
-    // Enforce reel owner's who_can_comment
-    if (reelOwnerId && reelOwnerId !== myId) {
-      try {
-        const { data: allowed } = await supabase.rpc("can_comment", {
-          sender: myId,
-          recipient: reelOwnerId,
-        })
-        if (allowed === false) {
-          setBusy(false)
-          setCanComment(false)
-          setCanCommentReason("This user doesn't accept comments")
-          return
-        }
-      } catch (e) { console.warn("can_comment check failed", e) }
-    }
-
-    const { error } = await supabase.from("reel_comments").insert({
-      reel_id: reelId,
-      user_id: myId,
-      content: body.slice(0, 500),
-      reply_to_id: replyingTo?.id || null,
-    })
-    setBusy(false)
-    if (!error) {
-      setText(""); setReplyingTo(null)
-      load()
-      try {
-        const { data: r } = await supabase.from("reels").select("user_id").eq("id", reelId).maybeSingle()
-        if (r?.user_id && r.user_id !== myId) {
-          await supabase.from("notifications").insert({
-            user_id: r.user_id,
-            actor_id: myId,
-            type: "reel_comment",
-            ref_id: String(reelId),
-            ref_type: "reel",
-            body: "commented on your reel",
-          })
-        }
-      } catch (e) { console.warn("reel comment notify failed", e) }
+    if (!text.trim() || busy) return
+    setBusy(true)
+    try {
+      const body = { action: "insert", reelId, content: text.trim() }
+      if (replyingTo) body.replyToId = replyingTo.id
+      const res = await fetch(`${API_BASE_URL}/api/reels/comments/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j?.success) {
+        if (j?.error === "COMMENTS_OFF") setCanComment(false), setCanCommentReason("Comments are turned off")
+        else if (j?.error === "COMMENT_NOT_ALLOWED") setCanComment(false), setCanCommentReason("You can't comment here")
+        return
+      }
+      setText("")
+      setReplyingTo(null)
+      setMentionResults([])
+      setMentionQuery(null)
+      await load()
+    } finally {
+      setBusy(false)
     }
   }
 
   async function saveEdit(id) {
-    const body = editText.trim()
-    if (!body || busy) return
+    if (!editText.trim() || busy) return
     setBusy(true)
-    const nowIso = new Date().toISOString()
-    const { error } = await supabase.from("reel_comments")
-      .update({ content: body.slice(0, 500), edited_at: nowIso })
-      .eq("id", id).eq("user_id", myId)
-    setBusy(false)
-    if (error) return
-    setComments((cur) => cur.map((c) => c.id === id ? { ...c, content: body.slice(0, 500), edited_at: nowIso } : c))
-    setEditingId(null); setEditText("")
-  }
-
-  async function togglePin(comment) {
-    if (!reelOwnerId || reelOwnerId !== myId) return
-    const next = comment.pinned_at ? null : new Date().toISOString()
-    tap("light")
-    if (next) {
-      const others = comments.filter((c) => c.id !== comment.id && c.pinned_at)
-      for (const o of others) {
-        await supabase.from("reel_comments").update({ pinned_at: null }).eq("id", o.id)
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/reels/comments/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "edit", id, content: editText.trim() }),
+      })
+      const j = await res.json().catch(() => null)
+      if (j?.success) {
+        setComments((prev) => prev.map((c) =>
+          c.id === id ? { ...c, content: editText.trim(), edited_at: new Date().toISOString() } : c
+        ))
+        setEditingId(null); setEditText("")
       }
+    } finally {
+      setBusy(false)
     }
-    await supabase.from("reel_comments").update({ pinned_at: next }).eq("id", comment.id)
-    setComments((cur) => {
-      const updated = cur.map((c) => {
-        if (c.id === comment.id) return { ...c, pinned_at: next }
-        if (next && c.pinned_at) return { ...c, pinned_at: null }
-        return c
-      })
-      return updated.slice().sort((a, b) => {
-        if (a.pinned_at && !b.pinned_at) return -1
-        if (b.pinned_at && !a.pinned_at) return 1
-        return new Date(a.created_at) - new Date(b.created_at)
-      })
-    })
   }
 
   async function remove(id) {
-    if (!confirm("Delete this comment?")) return
-    await supabase.from("reel_comments").update({ deleted_at: new Date().toISOString(), content: "" }).eq("id", id)
-    setComments((cur) => cur.map((c) => c.id === id ? { ...c, deleted_at: new Date().toISOString(), content: "" } : c))
+    setBusy(true)
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/reels/comments/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "soft_delete", id }),
+      })
+      const j = await res.json().catch(() => null)
+      if (j?.success) await load()
+    } finally {
+      setBusy(false)
+    }
   }
 
-  async function toggleReaction(id, emoji) {
-    if (!myId) return
+  async function togglePin(c) {
+    const action = c.pinned_at ? "unpin" : "pin"
+    await fetch(`${API_BASE_URL}/api/reels/comments/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, id: c.id }),
+    }).then((r) => r.json()).catch(() => null)
+    await load()
+  }
+
+  async function toggleReaction(commentId, emoji) {
     tap("light")
-    const cur = reactions.get(id)?.get(myId)
-    const next = new Map(reactions)
-    const inner = new Map(next.get(id) || [])
-    if (cur === emoji) {
-      inner.delete(myId)
-      await supabase.from("reel_comment_reactions").delete().eq("comment_id", id).eq("user_id", myId)
-    } else if (cur) {
-      inner.set(myId, emoji)
-      await supabase.from("reel_comment_reactions").update({ reaction: emoji }).eq("comment_id", id).eq("user_id", myId)
-    } else {
-      inner.set(myId, emoji)
-      await supabase.from("reel_comment_reactions").insert({ comment_id: id, user_id: myId, reaction: emoji })
-    }
-    next.set(id, inner)
-    setReactions(next)
+    const c = comments.find((x) => x.id === commentId)
+    const myR = c?.my_reaction
+    const action = myR === emoji ? "remove" : "set"
+    const body = { source: "reel", commentId, action }
+    if (action === "set") body.reaction = emoji
+    await fetch(`${API_BASE_URL}/api/comment_reactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => null)
+    // Optimistic update
+    setComments((prev) => prev.map((x) => {
+      if (x.id !== commentId) return x
+      const counts = { ...(x.reaction_counts || {}) }
+      if (action === "remove" && myR) {
+        counts[myR] = Math.max((counts[myR] || 1) - 1, 0)
+        if (counts[myR] === 0) delete counts[myR]
+      } else {
+        if (myR) {
+          counts[myR] = Math.max((counts[myR] || 1) - 1, 0)
+          if (counts[myR] === 0) delete counts[myR]
+        }
+        counts[emoji] = (counts[emoji] || 0) + 1
+      }
+      return { ...x, reaction_counts: counts, my_reaction: action === "set" ? emoji : null }
+    }))
     setPickerFor(null)
   }
 
-  function grouped() {
-    const visible = comments.filter((c) => !c.deleted_at)
-    const roots = []
-    const byParent = new Map()
-    visible.forEach((c) => {
-      if (!c.reply_to_id) roots.push(c)
-      else {
-        if (!byParent.has(c.reply_to_id)) byParent.set(c.reply_to_id, [])
-        byParent.get(c.reply_to_id).push(c)
-      }
-    })
-    return roots.map((r) => ({
-      root: r,
-      replies: byParent.get(r.id) || [],
-    }))
-  }
-
-  const groupedList = grouped()
-  const total = comments.filter((c) => !c.deleted_at).length
-
   return (
-    <div className="fixed inset-0 z-[300] flex items-end" onClick={onClose}>
-      <div className="absolute inset-0 bg-black/50" />
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-[480px] mx-auto bg-[#0B0B14] rounded-t-[24px] border-t border-white/10 flex flex-col"
-        style={{ maxHeight: "85dvh", height: "85dvh" }}
-      >
-        <div className="flex items-center justify-between px-4 py-3 border-b border-white/8 shrink-0">
-          <span className="text-cream font-bold text-[15px]">
-            {total} {total === 1 ? "comment" : "comments"}
-          </span>
-          <button onClick={onClose} className="w-9 h-9 rounded-full grid place-items-center text-muted" aria-label="Close">
-            <X size={20} />
+    <div className="fixed inset-0 z-50 flex flex-col bg-black/80 backdrop-blur-sm" onClick={onClose}>
+      <div className="mt-auto w-full max-w-lg mx-auto bg-surface rounded-t-3xl flex flex-col max-h-[82svh]" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between px-5 pt-4 pb-3 shrink-0 border-b border-white/8">
+          <h3 className="text-cream font-bold text-[15px]">Comments</h3>
+          <button onClick={onClose} className="w-8 h-8 rounded-full bg-white/[0.06] grid place-items-center" aria-label="Close">
+            <X size={16} strokeWidth={2.5} className="text-muted" />
           </button>
         </div>
 
-        <div ref={listRef} className="flex-1 overflow-y-auto px-4 py-3">
+        <div ref={listRef} className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-5">
           {loading ? (
-            <div className="grid place-items-center h-32 text-muted text-[13px]">Loading…</div>
-          ) : groupedList.length === 0 ? (
-            <div className="grid place-items-center h-full text-center">
-              <div>
-                <p className="text-cream font-bold text-[15px] mb-1">No comments yet</p>
-                <p className="text-muted text-[13px]">Be the first to say something.</p>
-              </div>
+            <div className="flex justify-center py-10">
+              <div className="w-6 h-6 rounded-full border-2 border-purple-500 border-t-transparent animate-spin" />
             </div>
+          ) : comments.length === 0 ? (
+            <p className="text-muted text-[13px] text-center py-10">No comments yet. Be the first!</p>
           ) : (
-            <div className="flex flex-col gap-4">
-              {groupedList.map(({ root, replies }) => {
+            <div className="flex flex-col gap-5">
+              {comments.map((root) => {
                 const prof = profiles.get(root.user_id)
                 const photoPath = photos.get(root.user_id)
                 const name = prof?.display_name || prof?.username || "Someone"
                 const mine = root.user_id === myId
+                const rs = replyState.get(root.id) || {}
+                const shownReplies = rs.rows ? rs.rows : (root.reply_preview || [])
+                const totalReplies = root.reply_count || 0
+                const shownCount = shownReplies.length
+                const moreCount = rs.rows
+                  ? (rs.hasMore ? "more" : 0)
+                  : Math.max(totalReplies - shownCount, 0)
+
                 return (
                   <div key={root.id} id={"comment-" + root.id}>
                     {renderComment(root, prof, photoPath, name, mine, false)}
-                    {replies.length > 0 && (
+                    {shownReplies.length > 0 && (
                       <div className="flex flex-col gap-3 mt-3 pl-11">
-                        {replies.map((rep) => {
+                        {shownReplies.map((rep) => {
                           const p2 = profiles.get(rep.user_id)
                           const ph2 = photos.get(rep.user_id)
                           const n2 = p2?.display_name || p2?.username || "Someone"
@@ -314,9 +346,28 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
                         })}
                       </div>
                     )}
+                    {(moreCount > 0 || rs.loading) && (
+                      <button
+                        onClick={() => loadReplies(root.id)}
+                        disabled={rs.loading}
+                        className="ml-11 mt-2 text-purple-400 text-[11.5px] font-semibold disabled:opacity-50"
+                      >
+                        {rs.loading ? "Loading…" : typeof moreCount === "number" ? `View ${moreCount} more repl${moreCount === 1 ? "y" : "ies"}` : "View more replies"}
+                      </button>
+                    )}
                   </div>
                 )
               })}
+
+              {hasMore && (
+                <button
+                  onClick={loadMore}
+                  disabled={loadingMore}
+                  className="w-full py-2.5 text-purple-400 text-[12.5px] font-semibold text-center disabled:opacity-50"
+                >
+                  {loadingMore ? "Loading…" : "Load more comments"}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -337,7 +388,6 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
         )}
 
         <div className="px-3 py-3 border-t border-white/8 shrink-0" style={{ paddingBottom: "max(12px, var(--safe-bottom, 8px))" }}>
-
           {mentionResults.length > 0 && mentionQuery !== null && (
             <div className="mb-2 max-h-40 overflow-y-auto rounded-2xl bg-elevated border border-white/10">
               {mentionResults.map((u) => (
@@ -369,7 +419,7 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
             <div className="flex items-center gap-2">
               <input
                 value={text}
-                onChange={(e) => setText(e.target.value.slice(0, 500))}
+                onChange={handleTextChange}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) submit() }}
                 placeholder={replyingTo ? "Write a reply…" : "Add a comment…"}
                 className="flex-1 h-11 rounded-full bg-white/[0.06] border border-white/10 px-4 text-cream text-[14px] placeholder:text-subtle focus:outline-none focus:border-purple-500"
@@ -394,9 +444,9 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
     const isOwner = reelOwnerId && reelOwnerId === myId
     const isPinned = !!c.pinned_at
     const showPin = isOwner && !isReply
-    const reacts = reactions.get(c.id) || new Map()
-    const myReaction = reacts.get(myId)
-    const reactCount = reacts.size
+    const counts = c.reaction_counts || {}
+    const myReaction = c.my_reaction || null
+    const reactCount = Object.values(counts).reduce((s, n) => s + n, 0)
     const isEditing = editingId === c.id
     return (
       <div className="flex items-start gap-2.5">
@@ -453,7 +503,7 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
               {!isReply && (
                 <button onClick={() => { tap("light"); setReplyingTo(c) }} className="text-muted text-[11.5px] font-semibold">Reply</button>
               )}
-              {mine && !c.deleted_at && (
+              {(mine || isOwner) && !c.deleted_at && (
                 <>
                   {showPin && (
                     <button
@@ -463,9 +513,11 @@ export default function ReelComments({ reelId, onClose, onCountChange, initialCo
                       <Pin size={11} fill={isPinned ? "currentColor" : "none"} /> {isPinned ? "Unpin" : "Pin"}
                     </button>
                   )}
-                  <button onClick={() => { setEditingId(c.id); setEditText(c.content) }} className="text-muted text-[11.5px] font-semibold inline-flex items-center gap-1">
-                    <Pencil size={11} /> Edit
-                  </button>
+                  {mine && (
+                    <button onClick={() => { setEditingId(c.id); setEditText(c.content) }} className="text-muted text-[11.5px] font-semibold inline-flex items-center gap-1">
+                      <Pencil size={11} /> Edit
+                    </button>
+                  )}
                   <button onClick={() => remove(c.id)} className="text-red-400/80 text-[11.5px] font-semibold inline-flex items-center gap-1">
                     <Trash2 size={11} /> Delete
                   </button>

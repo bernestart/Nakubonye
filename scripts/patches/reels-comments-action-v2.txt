@@ -1,0 +1,231 @@
+      if (path === "/api/reels/comments/action" && request.method === "POST") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        const BIGINT_RE = /^[1-9][0-9]{0,18}$/;
+        const MAX_LEN = 500;
+
+        try {
+          const b = await request.json().catch(() => ({}));
+          const action = String(b.action || "");
+          const ACTIONS = new Set(["insert", "edit", "delete", "soft_delete", "pin", "unpin"]);
+          if (!ACTIONS.has(action)) return out(400, { success: false, error: "INVALID_ACTION" });
+
+          // ---------------------------------------------------------------
+          // INSERT (top-level comment or reply)
+          // ---------------------------------------------------------------
+          if (action === "insert") {
+            const reelId = String(b.reelId || "");
+            if (!BIGINT_RE.test(reelId)) return out(400, { success: false, error: "INVALID_REEL_ID" });
+
+            const content = typeof b.content === "string" ? b.content.trim() : "";
+            if (!content || content.length > MAX_LEN) return out(400, { success: false, error: "INVALID_CONTENT" });
+
+            const replyRaw = b.replyToId == null || b.replyToId === "" ? "" : String(b.replyToId);
+            if (replyRaw && !BIGINT_RE.test(replyRaw)) return out(400, { success: false, error: "INVALID_REPLY_ID" });
+
+            const reelR = await queryDatabase(`
+              SELECT
+                r.user_id,
+                COALESCE(r.allow_comments, true) AS allow_comments,
+                public.can_comment($2::uuid, r.user_id) AS owner_allows_comment
+              FROM reels r
+              LEFT JOIN user_settings us ON us.user_id = r.user_id
+              WHERE r.id = $1::bigint
+                AND r.is_active = true
+                AND NOT EXISTS (
+                  SELECT 1 FROM blocks bl
+                  WHERE (bl.blocker_id = $2::uuid AND bl.blocked_id = r.user_id)
+                     OR (bl.blocker_id = r.user_id AND bl.blocked_id = $2::uuid)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM user_mutes um
+                  WHERE um.muter_id = $2::uuid
+                    AND um.muted_id = r.user_id
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM reel_hides rh
+                  WHERE rh.user_id = $2::uuid
+                    AND rh.reel_id = r.id
+                )
+                AND (
+                  r.user_id = $2::uuid
+                  OR (
+                    (
+                      COALESCE(r.audience, 'public') = 'public'
+                      OR (r.audience = 'matches' AND EXISTS (
+                        SELECT 1 FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
+                    )
+                    AND (
+                      COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                      OR (us.who_can_see_reels = 'matches' AND EXISTS (
+                        SELECT 1 FROM matches m
+                        WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
+                           OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
+                      OR (us.who_can_see_reels = 'following' AND EXISTS (
+                        SELECT 1 FROM follows f
+                        WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid))
+                      OR (us.who_can_see_reels = 'followers' AND EXISTS (
+                        SELECT 1 FROM follows f
+                        WHERE f.follower_id = $2::uuid AND f.following_id = r.user_id))
+                    )
+                  )
+                )
+              LIMIT 1
+            `, [reelId, me.id]);
+
+            if (!reelR.rows.length) return out(404, { success: false, error: "REEL_NOT_FOUND" });
+
+            const reel = reelR.rows[0];
+            const ownerId = String(reel.user_id);
+            const isOwner = ownerId === String(me.id);
+
+            if (!isOwner && reel.allow_comments !== true) {
+              return out(403, { success: false, error: "COMMENTS_OFF", reason: "Comments are turned off" });
+            }
+            if (!isOwner && reel.owner_allows_comment !== true) {
+              return out(403, { success: false, error: "COMMENT_NOT_ALLOWED", reason: "You can't comment here" });
+            }
+
+            // Replies: single-level threads. A reply to a reply attaches to the root.
+            let rootId = null;
+            if (replyRaw) {
+              const parentR = await queryDatabase(`
+                SELECT c.id::text AS id, c.reply_to_id::text AS reply_to_id
+                FROM reel_comments c
+                WHERE c.id = $1::bigint
+                  AND c.reel_id = $2::bigint
+                  AND c.deleted_at IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM blocks bl
+                    WHERE (bl.blocker_id = $3::uuid AND bl.blocked_id = c.user_id)
+                       OR (bl.blocker_id = c.user_id AND bl.blocked_id = $3::uuid)
+                  )
+                LIMIT 1
+              `, [replyRaw, reelId, me.id]);
+
+              if (!parentR.rows.length) return out(404, { success: false, error: "PARENT_NOT_FOUND" });
+              rootId = parentR.rows[0].reply_to_id || parentR.rows[0].id;
+            }
+
+            const inserted = await queryDatabase(`
+              INSERT INTO reel_comments (reel_id, user_id, content, reply_to_id)
+              VALUES ($1::bigint, $2::uuid, $3, $4::bigint)
+              RETURNING id::text AS id, reel_id::text AS reel_id, user_id::text AS user_id,
+                        content, reply_to_id::text AS reply_to_id, created_at, edited_at, pinned_at
+            `, [reelId, me.id, content, rootId]);
+
+            // Notify the reel owner. Contract: type reel_comment, ref_id = reel id, ref_type reel.
+            if (!isOwner) {
+              await queryDatabase(`
+                INSERT INTO notifications (user_id, actor_id, type, ref_id, ref_type, body)
+                VALUES ($1::uuid, $2::uuid, 'reel_comment', $3, 'reel', 'commented on your reel')
+              `, [ownerId, me.id, reelId]).catch((e) => {
+                console.warn("[reels/comments/action] notify failed: " + String((e && e.message) || "").slice(0, 120));
+              });
+            }
+
+            return out(200, { success: true, data: inserted.rows[0] || null });
+          }
+
+          // All remaining actions target an existing comment.
+          const commentId = String(b.id || "");
+          if (!BIGINT_RE.test(commentId)) return out(400, { success: false, error: "INVALID_COMMENT_ID" });
+
+          // ---------------------------------------------------------------
+          // EDIT (author only)
+          // ---------------------------------------------------------------
+          if (action === "edit") {
+            const content = typeof b.content === "string" ? b.content.trim() : "";
+            if (!content || content.length > MAX_LEN) return out(400, { success: false, error: "INVALID_CONTENT" });
+
+            const edited = await queryDatabase(`
+              UPDATE reel_comments
+              SET content = $3, edited_at = NOW()
+              WHERE id = $1::bigint AND user_id = $2::uuid AND deleted_at IS NULL
+              RETURNING id::text AS id, content, edited_at
+            `, [commentId, me.id, content]);
+
+            if (!edited.rows.length) return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            return out(200, { success: true, data: edited.rows[0] });
+          }
+
+          // ---------------------------------------------------------------
+          // DELETE / SOFT_DELETE (comment author or reel owner)
+          // Soft delete keeps reply threads intact and clears any pin.
+          // ---------------------------------------------------------------
+          if (action === "delete" || action === "soft_delete") {
+            const changed = await queryDatabase(`
+              UPDATE reel_comments rc
+              SET deleted_at = NOW(), content = '', pinned_at = NULL
+              WHERE rc.id = $1::bigint
+                AND rc.deleted_at IS NULL
+                AND (
+                  rc.user_id = $2::uuid
+                  OR EXISTS (SELECT 1 FROM reels r WHERE r.id = rc.reel_id AND r.user_id = $2::uuid)
+                )
+              RETURNING rc.id
+            `, [commentId, me.id]);
+
+            if (!changed.rows.length) return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+            return out(200, { success: true });
+          }
+
+          // ---------------------------------------------------------------
+          // PIN / UNPIN (reel owner only, root comments only, one pin per reel)
+          // ---------------------------------------------------------------
+          const targetR = await queryDatabase(`
+            SELECT rc.reel_id::text AS reel_id
+            FROM reel_comments rc
+            JOIN reels r ON r.id = rc.reel_id
+            WHERE rc.id = $1::bigint
+              AND rc.deleted_at IS NULL
+              AND rc.reply_to_id IS NULL
+              AND r.user_id = $2::uuid
+            LIMIT 1
+          `, [commentId, me.id]);
+
+          if (!targetR.rows.length) return out(404, { success: false, error: "NOT_FOUND_OR_FORBIDDEN" });
+          const targetReelId = targetR.rows[0].reel_id;
+
+          if (action === "unpin") {
+            await queryDatabase(
+              `UPDATE reel_comments SET pinned_at = NULL WHERE id = $1::bigint`,
+              [commentId]
+            );
+            return out(200, { success: true });
+          }
+
+          // pin: clear other pins on this reel, then pin the target.
+          // The unique index reel_comments_one_pin_idx guarantees at most one pin
+          // even if two requests race; the loser gets 409 and can retry.
+          await queryDatabase(`
+            UPDATE reel_comments
+            SET pinned_at = NULL
+            WHERE reel_id = $1::bigint AND pinned_at IS NOT NULL AND id <> $2::bigint
+          `, [targetReelId, commentId]);
+
+          try {
+            await queryDatabase(`
+              UPDATE reel_comments
+              SET pinned_at = NOW()
+              WHERE id = $1::bigint AND deleted_at IS NULL
+            `, [commentId]);
+          } catch (e) {
+            if (e && String(e.code || "") === "23505") {
+              return out(409, { success: false, error: "PIN_CONFLICT" });
+            }
+            throw e;
+          }
+
+          return out(200, { success: true });
+        } catch (err) {
+          console.error("[reels/comments/action] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REEL_COMMENT_ACTION_FAILED" });
+        }
+      }
+
