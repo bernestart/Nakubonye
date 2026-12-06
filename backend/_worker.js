@@ -663,12 +663,21 @@ export default {
                   )
                 )
                 OR (
-                  us.who_can_see_online IN ('following', 'followers')
+                  us.who_can_see_online = 'following'
                   AND EXISTS (
                     SELECT 1
                     FROM follows f
                     WHERE f.follower_id = p.id
                       AND f.following_id = $1::uuid
+                  )
+                )
+                OR (
+                  us.who_can_see_online = 'followers'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM follows f
+                    WHERE f.follower_id = $1::uuid
+                      AND f.following_id = p.id
                   )
                 )
               )
@@ -1669,7 +1678,7 @@ export default {
               ? queryDatabase("SELECT id, community_id, author_id, content, image_path, image_paths, created_at, pinned_until FROM community_posts WHERE community_id = ANY($1::bigint[]) AND created_at < $2::timestamptz ORDER BY created_at DESC LIMIT 20", [myCommIds.map(Number), cursor])
               : { rows: [] },
             queryDatabase("SELECT id, user_id, content, image_path, image_paths, audience, created_at, location_text, feeling_text, publish_at FROM user_posts WHERE user_id = ANY($1::uuid[]) AND is_active = true AND created_at < $2::timestamptz AND publish_at <= NOW() ORDER BY created_at DESC LIMIT 20", [[myId, ...matchIds, ...followIds].filter(Boolean), cursor]),
-            queryDatabase("SELECT r.id, r.user_id, r.video_url, r.thumbnail_url, r.caption, r.mirrored, r.cover_frame_time, r.created_at FROM reels r LEFT JOIN user_settings us ON us.user_id = r.user_id WHERE r.is_active = true AND r.audience = 'public' AND r.created_at < $1::timestamptz AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id) OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)) AND (r.user_id = $2::uuid OR COALESCE(us.who_can_see_reels, 'everyone') = 'everyone' OR (us.who_can_see_reels = 'matches' AND EXISTS (SELECT 1 FROM matches m WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id) OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id))) OR (us.who_can_see_reels IN ('following', 'followers') AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid))) ORDER BY r.created_at DESC LIMIT 4", [cursor, myId]),
+            queryDatabase("SELECT r.id, r.user_id, r.video_url, r.thumbnail_url, r.caption, r.mirrored, r.cover_frame_time, r.created_at FROM reels r LEFT JOIN user_settings us ON us.user_id = r.user_id WHERE r.is_active = true AND r.audience = 'public' AND r.created_at < $1::timestamptz AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = $2::uuid AND b.blocked_id = r.user_id) OR (b.blocker_id = r.user_id AND b.blocked_id = $2::uuid)) AND (r.user_id = $2::uuid OR COALESCE(us.who_can_see_reels, 'everyone') = 'everyone' OR (us.who_can_see_reels = 'matches' AND EXISTS (SELECT 1 FROM matches m WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id) OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id))) OR (us.who_can_see_reels = 'following' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid)) OR (us.who_can_see_reels = 'followers' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $2::uuid AND f.following_id = r.user_id))) ORDER BY r.created_at DESC LIMIT 4", [cursor, myId]),
             queryDatabase("SELECT id, seller_id, title, description, price, currency, category, location, image_paths, created_at FROM listings WHERE status = 'active' AND created_at < $1::timestamptz ORDER BY created_at DESC LIMIT 6", [cursor]),
             queryDatabase("SELECT id, provider_id, title, description, price, currency, category, duration_minutes, location, image_paths, created_at FROM services WHERE status = 'active' AND created_at < $1::timestamptz ORDER BY created_at DESC LIMIT 6", [cursor]),
             queryDatabase("SELECT post_id, post_type FROM post_hides WHERE user_id = $1::uuid", [myId]),
@@ -3112,9 +3121,12 @@ export default {
                               SELECT 1 FROM matches m
                               WHERE (m.user_one_id = $2::uuid AND m.user_two_id = r.user_id)
                                  OR (m.user_two_id = $2::uuid AND m.user_one_id = r.user_id)))
-                        OR (us.who_can_see_reels IN ('following', 'followers') AND EXISTS (
+                        OR (us.who_can_see_reels = 'following' AND EXISTS (
                               SELECT 1 FROM follows f
                               WHERE f.follower_id = r.user_id AND f.following_id = $2::uuid))
+                        OR (us.who_can_see_reels = 'followers' AND EXISTS (
+                              SELECT 1 FROM follows f
+                              WHERE f.follower_id = $2::uuid AND f.following_id = r.user_id))
                       )
                     )
                   )
@@ -3543,12 +3555,21 @@ export default {
                       )
                     )
                     OR (
-                      us.who_can_see_reels IN ('following', 'followers')
+                      us.who_can_see_reels = 'following'
                       AND EXISTS (
                         SELECT 1
                         FROM follows f
                         WHERE f.follower_id = r.user_id
                           AND f.following_id = $2::uuid
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels = 'followers'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = $2::uuid
+                          AND f.following_id = r.user_id
                       )
                     )
                   )
@@ -3682,12 +3703,21 @@ export default {
                       )
                     )
                     OR (
-                      us.who_can_see_reels IN ('following', 'followers')
+                      us.who_can_see_reels = 'following'
                       AND EXISTS (
                         SELECT 1
                         FROM follows f
                         WHERE f.follower_id = r.user_id
                           AND f.following_id = $2::uuid
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels = 'followers'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = $2::uuid
+                          AND f.following_id = r.user_id
                       )
                     )
                   )
@@ -3818,12 +3848,21 @@ export default {
                         )
                       )
                       OR (
-                        us.who_can_see_reels IN ('following', 'followers')
+                        us.who_can_see_reels = 'following'
                         AND EXISTS (
                           SELECT 1
                           FROM follows f
                           WHERE f.follower_id = r.user_id
                             AND f.following_id = $2::uuid
+                        )
+                      )
+                      OR (
+                        us.who_can_see_reels = 'followers'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM follows f
+                          WHERE f.follower_id = $2::uuid
+                            AND f.following_id = r.user_id
                         )
                       )
                     )
@@ -4535,11 +4574,19 @@ export default {
                     )
                   )
                   OR (
-                    us.who_can_see_reels IN ('following', 'followers')
+                    us.who_can_see_reels = 'following'
                     AND EXISTS (
                       SELECT 1 FROM follows f
                       WHERE f.follower_id = r.user_id
                         AND f.following_id = $1::uuid
+                    )
+                  )
+                  OR (
+                    us.who_can_see_reels = 'followers'
+                    AND EXISTS (
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = $1::uuid
+                        AND f.following_id = r.user_id
                     )
                   )
                 )
@@ -4909,12 +4956,21 @@ export default {
                       )
                     )
                     OR (
-                      us.who_can_see_reels IN ('following', 'followers')
+                      us.who_can_see_reels = 'following'
                       AND EXISTS (
                         SELECT 1
                         FROM follows f
                         WHERE f.follower_id = r.user_id
                           AND f.following_id = $2::uuid
+                      )
+                    )
+                    OR (
+                      us.who_can_see_reels = 'followers'
+                      AND EXISTS (
+                        SELECT 1
+                        FROM follows f
+                        WHERE f.follower_id = $2::uuid
+                          AND f.following_id = r.user_id
                       )
                     )
                   )
