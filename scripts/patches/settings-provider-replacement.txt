@@ -162,14 +162,14 @@ export function useSettings() {
 export const AUDIENCE_LEVELS = [
   { id: "everyone", label: "Everyone" },
   { id: "matches", label: "Matches" },
-  { id: "followers", label: "People I follow" },
+  { id: "following", label: "People I follow" },
   { id: "nobody", label: "Nobody" },
 ]
 
 export const PROFILE_VISIBILITY_LEVELS = [
   { id: "public", label: "Everyone" },
   { id: "matches", label: "Matches" },
-  { id: "followers", label: "People I follow" },
+  { id: "following", label: "People I follow" },
   { id: "nobody", label: "Nobody" },
 ]
 
@@ -188,13 +188,13 @@ export const REQUEST_LEVELS = [
 export const TAG_LEVELS = [
   { id: "everyone", label: "Everyone" },
   { id: "matches", label: "Matches" },
-  { id: "followers", label: "People I follow" },
+  { id: "following", label: "People I follow" },
   { id: "nobody", label: "Nobody" },
 ]
 
 export const VISIBILITY_LEVELS = [
   { id: "everyone", label: "Everyone" },
   { id: "matches", label: "Matches" },
-  { id: "followers", label: "People I follow" },
+  { id: "following", label: "People I follow" },
   { id: "only_me", label: "Only me" },
 ]
