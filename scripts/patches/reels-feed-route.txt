@@ -1,0 +1,330 @@
+      // GET /api/reels/feed — authenticated, paginated reels feed
+      // Tabs: foryou | following | watch
+      if (path === "/api/reels/feed" && request.method === "GET") {
+        const me = await getSessionUser(request, env, url);
+        const jh = { ...cors, "Content-Type": "application/json" };
+        const out = (status, obj) => new Response(JSON.stringify(obj), { status, headers: jh });
+        if (!me) return out(401, { success: false, error: "UNAUTHENTICATED" });
+
+        try {
+          const tabRaw = String(url.searchParams.get("tab") || "foryou");
+          const tab = ["foryou", "following", "watch"].includes(tabRaw) ? tabRaw : "foryou";
+          const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "15", 10) || 15, 1), 20);
+          const cursor = String(url.searchParams.get("cursor") || "");
+          const asOf = url.searchParams.get("as_of") || new Date().toISOString();
+
+          const BIGINT_RE = /^[1-9][0-9]{0,18}$/;
+          const isIsoLike = (s) => /^\d{4}-\d{2}-\d{2}T/.test(String(s || ""));
+
+          let rowsR;
+
+          const visibleWhere = `
+            r.is_active = true
+            AND NOT EXISTS (
+              SELECT 1 FROM blocks b
+              WHERE (b.blocker_id = $1::uuid AND b.blocked_id = r.user_id)
+                 OR (b.blocker_id = r.user_id AND b.blocked_id = $1::uuid)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM user_mutes um
+              WHERE um.muter_id = $1::uuid AND um.muted_id = r.user_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM reel_hides rh
+              WHERE rh.user_id = $1::uuid AND rh.reel_id = r.id
+            )
+            AND (
+              r.user_id = $1::uuid
+              OR (
+                (
+                  COALESCE(r.audience, 'public') = 'public'
+                  OR (
+                    r.audience = 'matches'
+                    AND EXISTS (
+                      SELECT 1 FROM matches m
+                      WHERE (m.user_one_id = $1::uuid AND m.user_two_id = r.user_id)
+                         OR (m.user_two_id = $1::uuid AND m.user_one_id = r.user_id)
+                    )
+                  )
+                )
+                AND (
+                  COALESCE(us.who_can_see_reels, 'everyone') = 'everyone'
+                  OR (
+                    us.who_can_see_reels = 'matches'
+                    AND EXISTS (
+                      SELECT 1 FROM matches m
+                      WHERE (m.user_one_id = $1::uuid AND m.user_two_id = r.user_id)
+                         OR (m.user_two_id = $1::uuid AND m.user_one_id = r.user_id)
+                    )
+                  )
+                  OR (
+                    us.who_can_see_reels IN ('following', 'followers')
+                    AND EXISTS (
+                      SELECT 1 FROM follows f
+                      WHERE f.follower_id = r.user_id
+                        AND f.following_id = $1::uuid
+                    )
+                  )
+                )
+              )
+            )
+          `;
+
+          const selectBase = `
+            SELECT
+              r.id::text AS id,
+              r.user_id::text AS user_id,
+              r.video_url,
+              r.thumbnail_url,
+              r.caption,
+              r.created_at,
+              r.kind,
+              r.mirrored,
+              r.cover_frame_time,
+              r.audio_track,
+              r.remix_of::text AS remix_of,
+              r.allow_remix,
+              r.allow_comments,
+              r.view_count,
+              r.like_count,
+              r.save_count,
+              r.audience,
+              r.clips,
+              r.trim_start,
+              r.trim_end,
+              r.filter_id,
+              r.text_overlays,
+              r.sticker_overlays,
+              r.location,
+              p.display_name,
+              p.username,
+              p.is_verified,
+              pp.storage_path AS author_photo,
+              EXISTS (
+                SELECT 1 FROM reel_likes ml
+                WHERE ml.reel_id = r.id AND ml.user_id = $1::uuid
+              ) AS is_liked,
+              EXISTS (
+                SELECT 1 FROM reel_saves ms
+                WHERE ms.reel_id = r.id AND ms.user_id = $1::uuid
+              ) AS is_saved,
+              (
+                SELECT COUNT(*)::int
+                FROM reel_comments rc
+                WHERE rc.reel_id = r.id AND rc.deleted_at IS NULL
+              ) AS comment_count
+            FROM reels r
+            JOIN profiles p ON p.id = r.user_id
+            LEFT JOIN user_settings us ON us.user_id = r.user_id
+            LEFT JOIN LATERAL (
+              SELECT storage_path
+              FROM profile_photos
+              WHERE profile_photos.user_id = r.user_id
+              ORDER BY is_primary DESC, display_order ASC
+              LIMIT 1
+            ) pp ON true
+          `;
+
+          if (tab === "following" || tab === "watch") {
+            let cursorCreated = null;
+            let cursorId = null;
+            if (cursor) {
+              const parts = cursor.split("|");
+              if (parts.length === 2 && isIsoLike(parts[0]) && BIGINT_RE.test(parts[1])) {
+                cursorCreated = parts[0];
+                cursorId = parts[1];
+              }
+            }
+
+            const tabExtra = tab === "following"
+              ? `AND (r.user_id = $1::uuid OR EXISTS (SELECT 1 FROM follows ff WHERE ff.follower_id = $1::uuid AND ff.following_id = r.user_id))`
+              : `AND r.kind = 'video'`;
+
+            rowsR = await queryDatabase(`
+              ${selectBase}
+              WHERE ${visibleWhere}
+                ${tabExtra}
+                AND (
+                  $3::timestamptz IS NULL
+                  OR (r.created_at, r.id) < ($3::timestamptz, $4::bigint)
+                )
+              ORDER BY r.created_at DESC, r.id DESC
+              LIMIT $2::int
+            `, [me.id, limit + 1, cursorCreated, cursorId]);
+          } else {
+            let cursorScore = null;
+            let cursorId = null;
+            if (cursor) {
+              const parts = cursor.split("|");
+              if (parts.length === 2 && /^-?\d+(\.\d+)?$/.test(parts[0]) && BIGINT_RE.test(parts[1])) {
+                cursorScore = parts[0];
+                cursorId = parts[1];
+              }
+            }
+
+            rowsR = await queryDatabase(`
+              WITH ranked AS (
+                SELECT
+                  q.*,
+                  (
+                    (CASE WHEN EXISTS (
+                      SELECT 1 FROM follows af
+                      WHERE af.follower_id = $1::uuid AND af.following_id = q.user_id::uuid
+                    ) THEN 3.0 ELSE 0.0 END)
+                    + (COALESCE(q.like_count, 0)::float * 1.5)
+                    + (EXP(-0.115 * EXTRACT(EPOCH FROM ($3::timestamptz - q.created_at)) / 3600) * 2.0)
+                  ) AS feed_score
+                FROM (
+                  ${selectBase}
+                  WHERE ${visibleWhere}
+                    AND r.created_at <= $3::timestamptz
+                    AND r.created_at >= ($3::timestamptz - INTERVAL '14 days')
+                ) q
+              )
+              SELECT *
+              FROM ranked
+              WHERE (
+                $4::float8 IS NULL
+                OR (feed_score, id::bigint) < ($4::float8, $5::bigint)
+              )
+              ORDER BY feed_score DESC, id::bigint DESC
+              LIMIT $2::int
+            `, [me.id, limit + 1, asOf, cursorScore, cursorId]);
+          }
+
+          const rows = rowsR.rows || [];
+          const page = rows.slice(0, limit);
+          const hasMore = rows.length > limit;
+
+          const reelIds = page.map((r) => String(r.id));
+          const authorIds = [...new Set(page.map((r) => String(r.user_id)))];
+
+          const [followR, matchR, muteR, hideR, remixR] = await Promise.all([
+            queryDatabase(`SELECT following_id::text AS id FROM follows WHERE follower_id = $1::uuid`, [me.id]),
+            queryDatabase(`SELECT CASE WHEN user_one_id = $1::uuid THEN user_two_id ELSE user_one_id END::text AS id FROM matches WHERE user_one_id = $1::uuid OR user_two_id = $1::uuid`, [me.id]),
+            queryDatabase(`SELECT muted_id::text AS id FROM user_mutes WHERE muter_id = $1::uuid`, [me.id]),
+            queryDatabase(`SELECT reel_id::text AS id FROM reel_hides WHERE user_id = $1::uuid`, [me.id]),
+            page.some((r) => r.remix_of)
+              ? queryDatabase(`
+                  SELECT
+                    r.id::text AS id,
+                    r.user_id::text AS user_id,
+                    r.video_url,
+                    r.thumbnail_url,
+                    r.caption,
+                    r.created_at,
+                    p.display_name,
+                    p.username,
+                    p.is_verified
+                  FROM reels r
+                  LEFT JOIN profiles p ON p.id = r.user_id
+                  WHERE r.id = ANY($1::bigint[])
+                `, [page.map((r) => r.remix_of).filter(Boolean)])
+              : { rows: [] },
+          ]);
+
+          const profiles = {};
+          const photos = {};
+          const likeCounts = {};
+          const commentCounts = {};
+          const viewCounts = {};
+          const saveCounts = {};
+          const likes = [];
+          const saves = {};
+          const remixOrigs = {};
+
+          for (const r of page) {
+            profiles[String(r.user_id)] = {
+              id: String(r.user_id),
+              display_name: r.display_name,
+              username: r.username,
+              is_verified: r.is_verified,
+            };
+            if (r.author_photo && !photos[String(r.user_id)]) photos[String(r.user_id)] = r.author_photo;
+            likeCounts[String(r.id)] = Number(r.like_count) || 0;
+            commentCounts[String(r.id)] = Number(r.comment_count) || 0;
+            viewCounts[String(r.id)] = Number(r.view_count) || 0;
+            saveCounts[String(r.id)] = Number(r.save_count) || 0;
+            if (r.is_liked) likes.push(String(r.id));
+            if (r.is_saved) saves[String(r.id)] = true;
+          }
+
+          for (const rr of remixR.rows || []) {
+            remixOrigs[String(rr.id)] = {
+              id: String(rr.id),
+              user_id: String(rr.user_id),
+              video_url: rr.video_url,
+              thumbnail_url: rr.thumbnail_url,
+              caption: rr.caption,
+              created_at: rr.created_at,
+              owner: {
+                id: String(rr.user_id),
+                display_name: rr.display_name,
+                username: rr.username,
+                is_verified: rr.is_verified,
+              },
+            };
+          }
+
+          let nextCursor = null;
+          if (hasMore && page.length) {
+            const last = page[page.length - 1];
+            nextCursor = tab === "foryou"
+              ? String(last.feed_score) + "|" + String(last.id)
+              : new Date(last.created_at).toISOString() + "|" + String(last.id);
+          }
+
+          return out(200, {
+            success: true,
+            tab,
+            as_of: asOf,
+            cursor: nextCursor,
+            hasMore,
+            reels: page.map((r) => ({
+              id: String(r.id),
+              user_id: String(r.user_id),
+              video_url: r.video_url,
+              thumbnail_url: r.thumbnail_url,
+              caption: r.caption,
+              created_at: r.created_at,
+              kind: r.kind,
+              mirrored: r.mirrored,
+              cover_frame_time: r.cover_frame_time,
+              audio_track: r.audio_track,
+              remix_of: r.remix_of ? String(r.remix_of) : null,
+              allow_remix: r.allow_remix,
+              allow_comments: r.allow_comments,
+              view_count: Number(r.view_count) || 0,
+              like_count: Number(r.like_count) || 0,
+              save_count: Number(r.save_count) || 0,
+              audience: r.audience,
+              clips: r.clips,
+              trim_start: r.trim_start,
+              trim_end: r.trim_end,
+              filter_id: r.filter_id,
+              text_overlays: r.text_overlays,
+              sticker_overlays: r.sticker_overlays,
+              location: r.location,
+            })),
+            profiles,
+            photos,
+            likes,
+            saves,
+            likeCounts,
+            commentCounts,
+            viewCounts,
+            saveCounts,
+            remixOrigs,
+            matches: (matchR.rows || []).map((r) => String(r.id)),
+            follows: (followR.rows || []).map((r) => String(r.id)),
+            mutes: (muteR.rows || []).map((r) => String(r.id)),
+            hides: (hideR.rows || []).map((r) => String(r.id)),
+            authorIds,
+            reelIds,
+          });
+        } catch (err) {
+          console.error("[reels/feed] " + String((err && err.message) || "").slice(0, 200));
+          return out(500, { success: false, error: "REELS_FEED_FAILED" });
+        }
+      }
+

@@ -12,6 +12,7 @@ import ReelComments from "../components/ReelComments"
 import ReelActionsSheet from "../components/ReelActionsSheet"
 import ReelSoundPage from "../components/reels/ReelSoundPage"
 import FollowButton from "../components/FollowButton"
+import { API_BASE_URL } from "../lib/api"
 
 function fypScore(reel) {
   const views = Number(reel.view_count) || 0
@@ -93,120 +94,37 @@ export default function Reels() {
   const load = useCallback(async () => {
     if (!myId) return
     setLoading(true)
-    const rows = []; // BFF migrated
-    // Fetch who I follow (used by Following tab) + who I muted
-    const [followRes, muteRes] = await Promise.all([
-    Promise.resolve({ data: [] }), // BFF migrated
-    Promise.resolve({ data: [] }), // BFF migrated
-    ])
-    const followRows = followRes.data
-    const muteSet = new Set((muteRes.data || []).map((m) => m.muted_id))
-    setMutedIds(muteSet)
-    // Load reel-visibility preferences for the authors in this batch
-    // Author reel-visibility is enforced server-side (get_suggested_reels + /api/feed/loadMore).
-    const __prefsMap = new Map()
-    const followSet = new Set((followRows || []).map((f) => f.following_id))
-    setFollowingIds(followSet)
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/reels/feed?tab=${feedTab}&limit=15`)
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
 
-    const list = (rows || []).filter((r) => {
-      if (hiddenIds.has(r.id)) return false
-      if (r.user_id === myId) return true
-      if (muteSet.has(r.user_id)) return false
+      const profMap = new Map(Object.entries(j.profiles || {}))
+      const photoMap = new Map(Object.entries(j.photos || {}))
 
-      // Author preference: who_can_see_reels gates the whole author's reel library
-      const pref = __prefsMap.get(r.user_id) || "everyone"
-      if (pref === "nobody") return false
-      if (pref === "matches" && !matchSet.has(r.user_id)) return false
-      if (pref === "following" && !followSet.has(r.user_id)) return false
-
-      const aud = r.audience || "public"
-      if (aud === "public") return true
-      if (aud === "matches") return matchSet.has(r.user_id)
-      if (aud === "private") return false
-      return true
-    }).filter((r) => {
-      if (feedTab === "foryou") return true
-      if (feedTab === "following") return followSet.has(r.user_id) || r.user_id === myId
-      if (feedTab === "watch") return r.kind === "video"
-      return true
-    })
-    const ranked = feedTab === "foryou" ? [...list].sort((a, b) => fypScore(b) - fypScore(a)) : list
-    setAuthorReelsVis((cur) => {
-      const merged = new Map(cur)
-      __prefsMap.forEach((v, k) => merged.set(k, v))
-      return merged
-    })
-    setReels(ranked)
-    setCursor(list.length > 0 ? list[list.length - 1].created_at : null)
-    setHasMore((rows || []).length >= 50)
-    loadingMoreRef.current = false
-
-    // viewCounts from DB
-    const vc = new Map()
-    list.forEach((r) => vc.set(r.id, Number(r.view_count) || 0))
-    setViewCounts(vc)
-
-    // Load my saved reels
-    const saveRows = []; // BFF migrated
-    setSavedIds(new Set((saveRows || []).map((r) => r.reel_id)))
-
-    // Load hidden reel ids for this user
-    const hideRows = []; // BFF migrated
-    const hidden = new Set((hideRows || []).map((h) => h.reel_id))
-    setHiddenIds(hidden)
-
-    // Load my matches so we can filter friends-only reels
-    const matchRows = []; // BFF migrated
-    const ms = new Set()
-    ;(matchRows || []).forEach((m) => {
-      ms.add(m.user_one_id === myId ? m.user_two_id : m.user_one_id)
-    })
-    setMatchSet(ms)
-
-    if (list.length > 0) {
-      const ids = [...new Set(list.map((r) => r.user_id))]
-    const profs = []; // BFF migrated
-      setProfiles(new Map((profs || []).map((p) => [p.id, p])))
-
-    const ph = []; // BFF migrated
-      const pm = new Map()
-      ;(ph || []).forEach((p) => { if (!pm.has(p.user_id)) pm.set(p.user_id, p.storage_path) })
-      setPhotos(pm)
-
-      // Load likes
-      const reelIds = list.map((r) => r.id)
-    const myLikes = []; // BFF migrated
-      setLikes(new Set((myLikes || []).map((l) => l.reel_id)))
-
-    const allLikes = []; // BFF migrated
-      const lc = new Map()
-      ;(allLikes || []).forEach((l) => lc.set(l.reel_id, (lc.get(l.reel_id) || 0) + 1))
-      setLikeCounts(lc)
-
-      // Comment counts
-    const allComments = []; // BFF migrated
-      const cc = new Map()
-      ;(allComments || []).forEach((c) => cc.set(c.reel_id, (cc.get(c.reel_id) || 0) + 1))
-      setCommentCounts(cc)
+      setReels(j.reels || [])
+      setProfiles(profMap)
+      setPhotos(photoMap)
+      setLikes(new Set(j.likes || []))
+      setLikeCounts(new Map(Object.entries(j.likeCounts || {})))
+      setCommentCounts(new Map(Object.entries(j.commentCounts || {})))
+      setViewCounts(new Map(Object.entries(j.viewCounts || {})))
+      setSavedIds(new Set(Object.keys(j.saves || {})))
+      setHiddenIds(new Set(j.hides || []))
+      setMatchSet(new Set(j.matches || []))
+      setFollowingIds(new Set(j.follows || []))
+      setMutedIds(new Set(j.mutes || []))
+      setRemixOriginals(new Map(Object.entries(j.remixOrigs || {})))
+      setCursor(j.cursor || null)
+      setHasMore(!!j.hasMore)
+      setCurrentIdx(0)
+    } catch (e) {
+      console.warn("[reels] load failed: " + String((e && e.message) || e).slice(0, 120))
+      setReels([])
+      setHasMore(false)
+    } finally {
+      setLoading(false)
     }
-    // Load remix original owners
-    const remixIds = list.map((r) => r.remix_of).filter(Boolean)
-    if (remixIds.length > 0) {
-    const origReels = []; // BFF migrated
-      if (origReels && origReels.length > 0) {
-        const ownerIds = [...new Set(origReels.map((r) => r.user_id))]
-    const owners = []; // BFF migrated
-        const ownerMap = new Map((owners || []).map((o) => [o.id, o]))
-        const rm = new Map()
-        origReels.forEach((r) => {
-          const owner = ownerMap.get(r.user_id)
-          rm.set(r.id, { ...r, owner })
-        })
-        setRemixOriginals(rm)
-      }
-    }
-
-    setLoading(false)
   }, [myId, feedTab])
 
   function handleRefreshTouchStart(e) {
@@ -243,105 +161,58 @@ export default function Reels() {
     if (!myId || loadingMoreRef.current || !hasMore || !cursor) return
     loadingMoreRef.current = true
     setLoadingMore(true)
-    const rows = []; // BFF migrated
-    const __lmAuthorIds = [...new Set((rows || []).map((r) => r.user_id))].filter(Boolean)
-    if (__lmAuthorIds.length > 0) {
-      try {
-    const __lmPrefs = []; // BFF migrated
-        if (__lmPrefs) {
-          setAuthorReelsVis((cur) => {
-            const merged = new Map(cur)
-            __lmPrefs.forEach((r) => merged.set(r.user_id, r.who_can_see_reels || "everyone"))
-            return merged
-          })
-        }
-      } catch {}
-    }
+    try {
+      const params = new URLSearchParams({ tab: feedTab, limit: "15", cursor })
+      const res = await fetch(`${API_BASE_URL}/api/reels/feed?${params}`)
+      const j = await res.json().catch(() => null)
+      if (!res.ok || !j || !j.success) throw new Error((j && j.error) || "HTTP " + res.status)
 
-    const filtered = (rows || []).filter((r) => {
-      if (hiddenIds.has(r.id)) return false
-      if (r.user_id === myId) return true
-
-      const pref = authorReelsVis.get(r.user_id) || "everyone"
-      if (pref === "nobody") return false
-      if (pref === "matches" && !matchSet.has(r.user_id)) return false
-      if (pref === "following" && !followingIds.has(r.user_id)) return false
-
-      const aud = r.audience || "public"
-      if (aud === "public") return true
-      if (aud === "matches") return matchSet.has(r.user_id)
-      if (aud === "private") return false
-      return true
-    })
-
-    if (filtered.length === 0) {
-      setHasMore(false)
-      setLoadingMore(false)
-      loadingMoreRef.current = false
-      return
-    }
-
-    // Dedup append
-    setReels((prev) => {
-      const seen = new Set(prev.map((r) => r.id))
-      return [...prev, ...filtered.filter((r) => !seen.has(r.id))]
-    })
-
-    const newIds = filtered.map((r) => r.id)
-    const newAuthorIds = [...new Set(filtered.map((r) => r.user_id))]
-
-    // Profiles
-    if (newAuthorIds.length > 0) {
-    const profs = []; // BFF migrated
+      const incoming = j.reels || []
+      setReels((prev) => {
+        const seen = new Set(prev.map((r) => String(r.id)))
+        return [...prev, ...incoming.filter((r) => !seen.has(String(r.id)))]
+      })
       setProfiles((prev) => {
         const next = new Map(prev)
-        ;(profs || []).forEach((p) => next.set(p.id, p))
+        Object.entries(j.profiles || {}).forEach(([k, v]) => next.set(k, v))
         return next
       })
-    const ph = []; // BFF migrated
       setPhotos((prev) => {
         const next = new Map(prev)
-        ;(ph || []).forEach((p) => { if (!next.has(p.user_id)) next.set(p.user_id, p.storage_path) })
+        Object.entries(j.photos || {}).forEach(([k, v]) => { if (!next.has(k)) next.set(k, v) })
         return next
       })
-    }
-
-    // Likes + comments
-    if (newIds.length > 0) {
-    const myLikes = []; // BFF migrated
-      setLikes((prev) => new Set([...prev, ...(myLikes || []).map((l) => l.reel_id)]))
-
-    const allLikes = []; // BFF migrated
+      setLikes((prev) => new Set([...prev, ...(j.likes || [])]))
       setLikeCounts((prev) => {
         const next = new Map(prev)
-        const cc = new Map()
-        ;(allLikes || []).forEach((l) => cc.set(l.reel_id, (cc.get(l.reel_id) || 0) + 1))
-        cc.forEach((v, k) => next.set(k, v))
+        Object.entries(j.likeCounts || {}).forEach(([k, v]) => next.set(k, v))
         return next
       })
-
-    const cmts = []; // BFF migrated
       setCommentCounts((prev) => {
         const next = new Map(prev)
-        const cc = new Map()
-        ;(cmts || []).forEach((c) => cc.set(c.reel_id, (cc.get(c.reel_id) || 0) + 1))
-        cc.forEach((v, k) => next.set(k, v))
+        Object.entries(j.commentCounts || {}).forEach(([k, v]) => next.set(k, v))
         return next
       })
+      setViewCounts((prev) => {
+        const next = new Map(prev)
+        Object.entries(j.viewCounts || {}).forEach(([k, v]) => next.set(k, v))
+        return next
+      })
+      setSavedIds((prev) => new Set([...prev, ...Object.keys(j.saves || {})]))
+      setRemixOriginals((prev) => {
+        const next = new Map(prev)
+        Object.entries(j.remixOrigs || {}).forEach(([k, v]) => next.set(k, v))
+        return next
+      })
+      setCursor(j.cursor || null)
+      setHasMore(!!j.hasMore)
+    } catch (e) {
+      console.warn("[reels] loadMore failed: " + String((e && e.message) || e).slice(0, 120))
+    } finally {
+      setLoadingMore(false)
+      loadingMoreRef.current = false
     }
-
-    // View counts
-    setViewCounts((prev) => {
-      const next = new Map(prev)
-      filtered.forEach((r) => next.set(r.id, Number(r.view_count) || 0))
-      return next
-    })
-
-    setCursor(filtered[filtered.length - 1].created_at)
-    setHasMore((rows || []).length >= 20)
-    setLoadingMore(false)
-    loadingMoreRef.current = false
-  }, [myId, hasMore, cursor, hiddenIds, matchSet])
+  }, [myId, feedTab, hasMore, cursor])
 
   // Auto-trigger loadMore when near the end
   useEffect(() => {
@@ -371,19 +242,7 @@ export default function Reels() {
     return () => { map.forEach((u) => { if (u && u.startsWith('blob:')) { try { URL.revokeObjectURL(u) } catch {} } }) }
   }, [])
 
-  useEffect(() => { load() }, [load])
 
-  // Online/offline tracking
-  useEffect(() => {
-    const onOnline = () => setIsOnline(true)
-    const onOffline = () => setIsOnline(false)
-    window.addEventListener("online", onOnline)
-    window.addEventListener("offline", onOffline)
-    return () => {
-      window.removeEventListener("online", onOnline)
-      window.removeEventListener("offline", onOffline)
-    }
-  }, [])
 
   // Load null blob URLs for reels in the current list
   useEffect(() => {
@@ -422,7 +281,7 @@ export default function Reels() {
     const timer = setTimeout(async () => {
       viewedThisSession.current.add(reel.id)
       try {
-    await fetch(`${API_BASE_URL}/api/reels/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view', reelId, userId: myId }) }).catch(() => {});
+    await fetch(`${API_BASE_URL}/api/reels/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'view', reelId: reel.id }) }).catch(() => {});
         // Optimistically bump the counter in UI
         setViewCounts((prev) => {
           const next = new Map(prev)
