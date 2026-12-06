@@ -4488,7 +4488,7 @@ export default {
           const tab = ["foryou", "following", "watch"].includes(tabRaw) ? tabRaw : "foryou";
           const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "15", 10) || 15, 1), 20);
           const cursor = String(url.searchParams.get("cursor") || "");
-          const asOf = url.searchParams.get("as_of") || new Date().toISOString();
+          let asOf = url.searchParams.get("as_of") || new Date().toISOString();
 
           const BIGINT_RE = /^[1-9][0-9]{0,18}$/;
           const isIsoLike = (s) => /^\d{4}-\d{2}-\d{2}T/.test(String(s || ""));
@@ -4633,7 +4633,24 @@ export default {
             let cursorId = null;
             if (cursor) {
               const parts = cursor.split("|");
-              if (parts.length === 2 && /^-?\d+(\.\d+)?$/.test(parts[0]) && BIGINT_RE.test(parts[1])) {
+
+              // Current cursor: as_of|score|id.
+              // Freezing as_of keeps ranking stable across every page.
+              if (
+                parts.length === 3
+                && isIsoLike(parts[0])
+                && /^-?\d+(\.\d+)?$/.test(parts[1])
+                && BIGINT_RE.test(parts[2])
+              ) {
+                asOf = parts[0];
+                cursorScore = parts[1];
+                cursorId = parts[2];
+              } else if (
+                // Temporary compatibility with cursors issued before this fix.
+                parts.length === 2
+                && /^-?\d+(\.\d+)?$/.test(parts[0])
+                && BIGINT_RE.test(parts[1])
+              ) {
                 cursorScore = parts[0];
                 cursorId = parts[1];
               }
@@ -4747,7 +4764,7 @@ export default {
           if (hasMore && page.length) {
             const last = page[page.length - 1];
             nextCursor = tab === "foryou"
-              ? String(last.feed_score) + "|" + String(last.id)
+              ? String(asOf) + "|" + String(last.feed_score) + "|" + String(last.id)
               : new Date(last.created_at).toISOString() + "|" + String(last.id);
           }
 
