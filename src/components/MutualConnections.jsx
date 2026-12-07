@@ -1,7 +1,7 @@
+import { API_BASE_URL } from "../lib/api"
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { Users } from "lucide-react"
-import { supabase } from "../lib/supabase"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
 
@@ -18,67 +18,16 @@ export default function MutualConnections({ userId, myId, accountType }) {
     ;(async () => {
       setLoading(true)
 
-      // Mutual follows — people I follow AND they follow
-      const [myFollowingRes, theirFollowingRes] = await Promise.all([
-        supabase.from("follows").select("following_id").eq("follower_id", myId).limit(500),
-        supabase.from("follows").select("following_id").eq("follower_id", userId).limit(500),
-      ])
-      const mine = new Set((myFollowingRes.data || []).map((r) => r.following_id))
-      const mutualIds = (theirFollowingRes.data || [])
-        .map((r) => r.following_id)
-        .filter((id) => mine.has(id) && id !== userId && id !== myId)
-
-      // Shared communities
-      const [myCommRes, theirCommRes] = await Promise.all([
-        supabase.from("community_memberships").select("community_id").eq("user_id", myId).limit(200),
-        supabase.from("community_memberships").select("community_id").eq("user_id", userId).limit(200),
-      ])
-      const myC = new Set((myCommRes.data || []).map((r) => r.community_id))
-      const sharedCommIds = (theirCommRes.data || [])
-        .map((r) => r.community_id)
-        .filter((id) => myC.has(id))
-
-      // Shared interests
-      const [myIntRes, theirIntRes] = await Promise.all([
-        supabase.from("profile_interests").select("interest_id").eq("profile_id", myId).limit(200),
-        supabase.from("profile_interests").select("interest_id").eq("profile_id", userId).limit(200),
-      ])
-      const myI = new Set((myIntRes.data || []).map((r) => r.interest_id))
-      const sharedIntIds = (theirIntRes.data || [])
-        .map((r) => r.interest_id)
-        .filter((id) => myI.has(id))
-
-      // Enrich: profiles + photos for mutuals
-      let profMap = new Map(), photoMap = new Map()
-      if (mutualIds.length > 0) {
-        const [profs, phs] = await Promise.all([
-          supabase.from("profiles").select("id, display_name, username, is_verified").in("id", mutualIds.slice(0, 30)),
-          supabase.from("profile_photos").select("user_id, storage_path, is_primary, display_order").in("user_id", mutualIds.slice(0, 30)).order("is_primary", { ascending: false }).order("display_order", { ascending: true }),
-        ])
-        ;(profs.data || []).forEach((p) => profMap.set(p.id, p))
-        ;(phs.data || []).forEach((x) => { if (!photoMap.has(x.user_id)) photoMap.set(x.user_id, x.storage_path) })
-      }
-
-      let commMap = new Map()
-      if (sharedCommIds.length > 0) {
-        const { data: comms } = await supabase.from("communities").select("id, slug, name, emoji, cover_color").in("id", sharedCommIds)
-        ;(comms || []).forEach((c) => commMap.set(c.id, c))
-      }
-
-      let intMap = new Map()
-      if (sharedIntIds.length > 0) {
-        const { data: ints } = await supabase.from("interests").select("id, name").in("id", sharedIntIds)
-        ;(ints || []).forEach((i) => intMap.set(i.id, i))
-      }
-
+      const r = await fetch(API_BASE_URL + "/api/mutual?user=" + encodeURIComponent(userId)).then(x => x.json()).catch(() => null)
       if (cancelled) return
-      setMutuals(mutualIds.slice(0, 12).map((id) => ({
-        id,
-        _profile: profMap.get(id),
-        _photo: photoMap.get(id) ? publicPhotoUrl(photoMap.get(id)) : null,
-      })))
-      setCommonCommunities(sharedCommIds.map((id) => commMap.get(id)).filter(Boolean))
-      setCommonInterests(sharedIntIds.map((id) => intMap.get(id)).filter(Boolean))
+      if (!r || !r.success) {
+        console.error("[MutualConnections]", r)
+        setMutuals([]); setCommonCommunities([]); setCommonInterests([]); setLoading(false)
+        return
+      }
+      setMutuals((r.mutuals || []).map((p) => ({ id: p.id, _profile: p, _photo: p.photo ? publicPhotoUrl(p.photo) : null })))
+      setCommonCommunities(r.communities || [])
+      setCommonInterests(r.interests || [])
       setLoading(false)
     })()
     return () => { cancelled = true }
