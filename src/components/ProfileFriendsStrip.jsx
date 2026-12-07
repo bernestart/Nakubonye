@@ -1,6 +1,6 @@
+import { API_BASE_URL } from "../lib/api"
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
-import { supabase } from "../lib/supabase"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
 import { tap } from "../lib/haptic"
@@ -19,42 +19,14 @@ export default function ProfileFriendsStrip({ userId, isMe = false }) {
     ;(async () => {
       setLoading(true)
       // Get people this user follows (their "friends" in FB terms)
-      const { data: rows } = await supabase
-        .from("follows")
-        .select("following_id")
-        .eq("follower_id", userId)
-        .limit(30)
-
-      const ids = (rows || []).map((r) => r.following_id).filter(Boolean)
+      const r = await fetch(API_BASE_URL + "/api/friends-strip?user=" + encodeURIComponent(userId)).then(x => x.json()).catch(() => null)
+      if (cancelled) return
+      const list = r && r.success ? (r.people || []) : []
+      const ids = list.map((p) => p.id)
       if (ids.length === 0) { setPeople([]); setLoading(false); return }
-
-      const [profsRes, photoRes, myFollowsRes] = await Promise.all([
-        supabase.from("profiles").select("id, display_name, username, is_verified, date_of_birth").in("id", ids),
-        supabase.from("profile_photos")
-          .select("user_id, storage_path, is_primary, display_order")
-          .in("user_id", ids)
-          .order("is_primary", { ascending: false })
-          .order("display_order", { ascending: true }),
-        myId ? supabase.from("follows").select("following_id").eq("follower_id", myId) : Promise.resolve({ data: [] }),
-      ])
-
-      const pMap = new Map((profsRes.data || []).map((p) => [p.id, p]))
-      const photoMap = new Map()
-      ;(photoRes.data || []).forEach((x) => { if (!photoMap.has(x.user_id)) photoMap.set(x.user_id, x.storage_path) })
-
-      // Mutual counts — count how many of my follows also follow these people
-      const myFollowSet = new Set((myFollowsRes.data || []).map((r) => r.following_id))
-      let mutualMap = new Map()
-      if (myFollowSet.size > 0 && ids.length > 0) {
-        const { data: mutualRows } = await supabase
-          .from("follows")
-          .select("following_id, follower_id")
-          .in("following_id", ids)
-          .in("follower_id", [...myFollowSet])
-        ;(mutualRows || []).forEach((r) => {
-          mutualMap.set(r.following_id, (mutualMap.get(r.following_id) || 0) + 1)
-        })
-      }
+      const pMap = new Map(list.map((p) => [p.id, p]))
+      const photoMap = new Map(list.filter((p) => p.photo).map((p) => [p.id, p.photo]))
+      const mutualMap = new Map(list.map((p) => [p.id, Number(p.mutual) || 0]))
 
       if (cancelled) return
       setPeople(ids.slice(0, 8).map((id) => {
