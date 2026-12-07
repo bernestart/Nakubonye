@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../lib/api"
 import { useEffect, useState } from "react"
 import { UserPlus, UserCheck } from "lucide-react"
 import { supabase } from "../lib/supabase"
@@ -14,15 +15,11 @@ export default function FollowButton({ userId, size = "md", onFollowChange }) {
     if (!myId || !userId || userId === myId) { setState("self"); return }
     let cancelled = false
     ;(async () => {
-      const [out, inc] = await Promise.all([
-        supabase.from("follows").select("follower_id").eq("follower_id", myId).eq("following_id", userId).maybeSingle(),
-        supabase.from("follows").select("follower_id").eq("follower_id", userId).eq("following_id", myId).maybeSingle(),
-      ])
+      const r = await fetch(API_BASE_URL + "/api/follow/status?user=" + encodeURIComponent(userId)).then(x => x.json()).catch(() => null)
       if (cancelled) return
-      if (out.error) console.error("[FollowButton/load-out]", out.error)
-      if (inc.error) console.error("[FollowButton/load-inc]", inc.error)
-      if (out.data) setState("following")
-      else if (inc.data) setState("follow_back")
+      if (!r || !r.success) { console.error("[FollowButton/load]", r); setState("follow"); return }
+      if (r.following) setState("following")
+      else if (r.followedBy) setState("follow_back")
       else setState("follow")
     })()
     return () => { cancelled = true }
@@ -37,27 +34,18 @@ export default function FollowButton({ userId, size = "md", onFollowChange }) {
     if (state === "following") {
       const prev = state
       setState("follow"); onFollowChange?.(false)
-      const { error } = await supabase.from("follows").delete()
-        .eq("follower_id", myId).eq("following_id", userId)
-      if (error) {
-        console.error("[FollowButton/delete]", error)
+      const r = await fetch(API_BASE_URL + "/api/follow?user=" + encodeURIComponent(userId), { method: "DELETE" }).then(x => x.json()).catch(() => null)
+      if (!r || !r.success) {
+        console.error("[FollowButton/delete]", r)
         setState(prev); onFollowChange?.(true)
       }
     } else {
       const prev = state
       setState("following"); onFollowChange?.(true)
-      const { error } = await supabase.from("follows")
-        .insert({ follower_id: myId, following_id: userId })
-      if (error && !error.message.includes("duplicate")) {
-        console.error("[FollowButton/insert]", error)
+      const r = await fetch(API_BASE_URL + "/api/follow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId }) }).then(x => x.json()).catch(() => null)
+      if (!r || !r.success) {
+        console.error("[FollowButton/follow]", r)
         setState(prev); onFollowChange?.(false)
-      } else if (!error) {
-        try {
-          await supabase.from("notifications").insert({
-            user_id: userId, actor_id: myId, type: "follow",
-            ref_id: myId, ref_type: "profile", body: "started following you",
-          })
-        } catch (e) { console.warn("follow notify failed", e) }
       }
     }
     setBusy(false)
