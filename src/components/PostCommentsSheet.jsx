@@ -1,8 +1,8 @@
+import { API_BASE_URL } from "../lib/api"
 import { motion } from "framer-motion"
 import { Send, X, Heart, Pencil, CornerDownRight, Pin, Play, Pause, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react"
 import VerifiedBadge from "./VerifiedBadge"
-import { supabase } from "../lib/supabase"
 import { loadBlockedIds } from "../lib/blocks"
 import { useAuth } from "../lib/auth"
 import { publicPhotoUrl } from "../lib/photo"
@@ -65,87 +65,46 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
       const table = source === "personal" ? "user_posts" : "community_posts"
     const commentTable = source === "personal" ? "user_post_comments" : "community_post_comments"
       const col = source === "personal" ? "user_id" : "author_id"
-      const { data } = await supabase.from(table).select(col).eq("id", postId).maybeSingle()
-      setPostAuthorId(data?.[col] || null)
+      
+      
     })()
   }, [postId, source])
 
       const load = useCallback(async () => {
     setLoading(true)
-    
-    // META-SCALE: Fetch personal comments from Cloudflare
-    if (source === "personal") {
-      try {
-        const res = await fetch(`https://nakubonye.bernestart.workers.dev/api/comments?postId=${postId}`);
-        const json = await res.json();
-        if (json.success) {
-          const list = json.data.slice().sort((a, b) => {
-            return new Date(a.created_at) - new Date(b.created_at);
-          });
-          setComments(list);
-          onCountChangeRef.current?.(list.filter((c) => !c.deleted_at).length);
-          setLoading(false);
-          return;
-        }
-      } catch (e) {
-        console.error("Failed to load Cloudflare comments", e);
+    try {
+      const src = source === "personal" ? "personal" : "community"
+      const res = await fetch(API_BASE_URL + "/api/post-comments?postId=" + encodeURIComponent(postId) + "&source=" + src).then((r) => r.json()).catch(() => null)
+      if (res && res.success) {
+        const pm = new Map((res.profiles || []).map((p) => [p.id, p]))
+        const list = (res.comments || []).map((c) => {
+          const p = pm.get(c.user_id)
+          return p ? { ...c, display_name: p.display_name, username: p.username, is_verified: p.is_verified } : c
+        }).sort((a, b) => {
+          if (a.pinned_at && !b.pinned_at) return -1
+          if (b.pinned_at && !a.pinned_at) return 1
+          return new Date(a.created_at) - new Date(b.created_at)
+        })
+        setComments(list)
+        onCountChangeRef.current?.(list.filter((c) => !c.deleted_at).length)
+        setPostAuthorId(res.postAuthorId || null)
+        setCanComment(res.canComment !== false)
+        setCanCommentReason(res.canComment === false ? "This user doesn't accept comments" : "")
+        setProfiles(pm)
+        setPhotos(new Map((res.photos || []).map((x) => [x.user_id, x.storage_path])))
+        const rmap = new Map()
+        ;(res.reactions || []).forEach((r) => {
+          if (!rmap.has(r.comment_id)) rmap.set(r.comment_id, new Map())
+          rmap.get(r.comment_id).set(r.user_id, r.reaction)
+        })
+        setReactions(rmap)
+      } else {
+        setComments([]); setProfiles(new Map()); setPhotos(new Map()); setReactions(new Map())
+        setCanComment(false); setCanCommentReason("Comments are unavailable")
       }
-    }
-
-    // Fallback to Supabase for community comments
-    const { data: rows } = await supabase
-      .from(commentTable)
-      .select("id, user_id, content, created_at, reply_to_id, edited_at, deleted_at, pinned_at")
-      .eq("post_id", postId)
-      .order("created_at", { ascending: true })
-      .limit(50)
-
-    const list = (rows || []).slice().sort((a, b) => {
-      if (a.pinned_at && !b.pinned_at) return -1
-      if (b.pinned_at && !a.pinned_at) return 1
-      return new Date(a.created_at) - new Date(b.created_at)
-    })
-    setComments(list)
-    onCountChangeRef.current?.(list.filter((c) => !c.deleted_at).length)
-
-    const ids = [...new Set(list.map((c) => c.user_id))]
-    if (ids.length > 0) {
-      const { data: profs } = await supabase
-        .from("profiles")
-        .select("id, display_name, username, is_verified")
-        .in("id", ids)
-      setProfiles(new Map((profs || []).map((p) => [p.id, p])))
-
-      const { data: ph } = await supabase
-        .from("profile_photos")
-        .select("user_id, storage_path, is_primary, display_order")
-        .in("user_id", ids)
-        .order("is_primary", { ascending: false })
-        .order("display_order", { ascending: true })
-      const pm = new Map()
-      ;(ph || []).forEach((p) => { if (!pm.has(p.user_id)) pm.set(p.user_id, p.storage_path) })
-      setPhotos(pm)
-    }
-
-    // Reactions
-    const commentIds = list.map((c) => c.id)
-    if (commentIds.length > 0) {
-      const { data: reacts } = await supabase
-        .from(reactTable)
-        .select("comment_id, user_id, reaction")
-        .in("comment_id", commentIds)
-      const rmap = new Map()
-      ;(reacts || []).forEach((r) => {
-        if (!rmap.has(r.comment_id)) rmap.set(r.comment_id, new Map())
-        rmap.get(r.comment_id).set(r.user_id, r.reaction)
-      })
-      setReactions(rmap)
-    } else {
-      setReactions(new Map())
-    }
-
+    } catch (e) { console.error("load comments failed", e) }
     setLoading(false)
-  }, [postId, table, reactTable])
+  }, [postId, source])
 
   useEffect(() => { load() }, [load])
 
@@ -162,11 +121,8 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
     setMentionQuery(q)
     const timer = setTimeout(async () => {
       try {
-        let query = supabase.from("profiles").select("id, display_name, username, is_verified").limit(8)
-        if (q.length >= 1) query = query.or(`username.ilike.${q}%,display_name.ilike.${q}%`)
-        if (myId) query = query.neq("id", myId)
-        query = query.limit(16)
-        const { data } = await query
+        const mr = await fetch(API_BASE_URL + "/api/profiles/mentions?q=" + encodeURIComponent(q)).then((r) => r.json()).catch(() => null)
+        const data = mr && mr.success ? mr.data : []
         const blocked = await loadBlockedIds(myId)
         setMentionResults((data || []).filter((u) => !blocked.has(u.id)).slice(0, 8))
       } catch (e) { console.warn("mention lookup failed", e) }
@@ -182,10 +138,7 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
 
     if (postAuthorId && postAuthorId !== myId) {
       try {
-        const { data: allowed } = await supabase.rpc("can_comment", {
-          sender: myId,
-          recipient: postAuthorId,
-        })
+        const allowed = canComment
         if (allowed === false) {
           setBusy(false)
           setCanComment(false)
@@ -222,33 +175,15 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
       console.log("INSERTING COMMENT:", { table, postId, myId, tempId, body });
       let data, error = null;
 
-      // META-SCALE: Personal comments go to Cloudflare, Community stays on Supabase
-      if (source === "personal") {
-        const res = await fetch("https://nakubonye.bernestart.workers.dev/api/comments", {
+      // Insert via BFF: session identity, visibility and can_comment enforced server-side
+      {
+        const res = await fetch(API_BASE_URL + "/api/post-comments", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            postId: postId,
-            userId: myId,
-            content: body.slice(0, 800),
-            replyToId: optimisticComment.reply_to_id
-          })
-        });
-        const json = await res.json();
-        if (json.success) {
-          data = json.data;
-        } else {
-          error = new Error(json.error);
-        }
-      } else {
-        const supabaseRes = await supabase.from("community_post_comments").insert({
-          post_id: postId,
-          user_id: myId,
-          content: body.slice(0, 800),
-          reply_to_id: optimisticComment.reply_to_id,
-        }).select().single();
-        data = supabaseRes.data;
-        error = supabaseRes.error;
+          body: JSON.stringify({ action: "insert", source: source === "personal" ? "personal" : "community", postId: String(postId), content: body.slice(0, 800), replyToId: optimisticComment.reply_to_id }),
+        }).then((r) => r.json()).catch((e) => ({ success: false, error: e.message }))
+        if (res.success) data = res.data
+        else error = new Error(res.error || "Comment failed")
       }
 
       if (error) throw error;
@@ -267,39 +202,33 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
     }
   }
 
+  const jpost = (p, m, body) => fetch(API_BASE_URL + p, { method: m, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json()).catch(() => null)
+  const srcName = () => (source === "personal" ? "personal" : "community")
+
   async function saveEdit(id) {
     const body = editText.trim()
     if (!body || busy) return
     setBusy(true)
-    const nowIso = new Date().toISOString()
-    const { error } = await supabase.from(table)
-      .update({ content: body.slice(0, 800), edited_at: nowIso })
-      .eq("id", id).eq("user_id", myId)
+    const res = await jpost("/api/comments", "PATCH", { source: srcName(), commentId: String(id), content: body.slice(0, 800) })
     setBusy(false)
-    if (error) return
+    if (!res || !res.success) return
+    const nowIso = (res.data && res.data.edited_at) || new Date().toISOString()
     setComments((cur) => cur.map((c) => c.id === id ? { ...c, content: body.slice(0, 800), edited_at: nowIso } : c))
     setEditingId(null); setEditText("")
   }
 
   async function togglePin(comment) {
-    if (!postAuthorId || postAuthorId !== myId) return
+    if (!postAuthorId || String(postAuthorId).toLowerCase() !== String(myId).toLowerCase()) return
     const next = comment.pinned_at ? null : new Date().toISOString()
     tap("light")
-    // Only one pinned comment per post — unpin others first
-    if (next) {
-      const others = comments.filter((c) => c.id !== comment.id && c.pinned_at)
-      for (const o of others) {
-        await supabase.from(table).update({ pinned_at: null }).eq("id", o.id)
-      }
-    }
-    await supabase.from(table).update({ pinned_at: next }).eq("id", comment.id)
+    const res = await jpost("/api/comments/pin", "POST", { source: srcName(), postId: String(postId), commentId: String(comment.id), pinnedAt: next })
+    if (!res || !res.success) return
     setComments((cur) => {
       const updated = cur.map((c) => {
         if (c.id === comment.id) return { ...c, pinned_at: next }
         if (next && c.pinned_at) return { ...c, pinned_at: null }
         return c
       })
-      // Re-sort pinned to top
       return updated.slice().sort((a, b) => {
         if (a.pinned_at && !b.pinned_at) return -1
         if (b.pinned_at && !a.pinned_at) return 1
@@ -310,8 +239,9 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
 
   async function remove(id) {
     if (!confirm("Delete this comment?")) return
-    await supabase.from(table).update({ deleted_at: new Date().toISOString(), content: "[deleted]" }).eq("id", id)
-    setComments((cur) => cur.map((c) => c.id === id ? { ...c, deleted_at: new Date().toISOString(), content: "[deleted]" } : c))
+    const res = await jpost("/api/post-comments", "POST", { action: "delete", source: srcName(), postId: String(postId), commentId: String(id) })
+    if (!res || !res.success) return
+    setComments((cur) => cur.map((c) => c.id === id ? { ...c, deleted_at: new Date().toISOString(), content: "[deleted]", pinned_at: null } : c))
   }
 
   async function toggleReaction(id, emoji) {
@@ -320,19 +250,13 @@ export default function PostCommentsSheet({ postId, source = "community", onClos
     const cur = reactions.get(id)?.get(myId)
     const next = new Map(reactions)
     const inner = new Map(next.get(id) || [])
-    if (cur === emoji) {
-      inner.delete(myId)
-      await supabase.from(reactTable).delete().eq("comment_id", id).eq("user_id", myId)
-    } else if (cur) {
-      inner.set(myId, emoji)
-      await supabase.from(reactTable).update({ reaction: emoji }).eq("comment_id", id).eq("user_id", myId)
-    } else {
-      inner.set(myId, emoji)
-      await supabase.from(reactTable).insert({ comment_id: id, user_id: myId, reaction: emoji })
-    }
+    if (cur === emoji) inner.delete(myId)
+    else inner.set(myId, emoji)
     next.set(id, inner)
     setReactions(next)
     setPickerFor(null)
+    const res = await jpost("/api/comment_reactions", "POST", { source: srcName(), commentId: String(id), action: cur === emoji ? "remove" : "set", reaction: emoji })
+    if (!res || !res.success) setReactions(reactions)
   }
 
   function grouped() {
