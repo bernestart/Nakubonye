@@ -1218,7 +1218,7 @@ export default {
         if (request.method === "POST") {
           const body = await request.json();
           const insertQuery = `INSERT INTO user_post_comments (post_id, user_id, content, reply_to_id) VALUES ($1, $2, $3, $4) RETURNING id, content, created_at, user_id, reply_to_id;`;
-          const data = await queryDatabase(insertQuery, [body.postId, body.userId, body.content, body.replyToId || null]);
+          const __me = await getSessionUser(request, env, url); if (!__me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors }); const data = await queryDatabase(insertQuery, [body.postId, String(__me.id), body.content, body.replyToId || null]);
           return new Response(JSON.stringify({ success: true, data: data.rows[0] }), { headers: { ...cors, "Content-Type": "application/json" } });
         }
         if (request.method === "GET") {
