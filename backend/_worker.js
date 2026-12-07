@@ -3725,7 +3725,7 @@ export default {
       // 28. PHASE T3: Profile Edit Save
       if (path === "/api/profile/edit/save" && request.method === "POST") {
         try {
-          const b = await request.json();
+          const b = await request.json(); const __sme = await getSessionUser(request, env, url); if (!__sme) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors }); b.myId = String(__sme.id);
           await queryDatabase(`UPDATE profiles SET display_name=$1, bio=$2, city=$3, country=$4, profession=$5, education=$6, religion=$7, relationship_status=$8, body_height_cm=$9, languages=$10, body_type=$11, personality=$12, relationship_preference=$13, music_genres=$14, smoker=$15, drinking=$16, partying=$17, exercise=$18, tattoos=$19, diet=$20, pets=$21, children=$22, hide_online_status=$23, hide_age=$24, incognito_mode=$25, only_matches_can_message=$26 WHERE id=$27`, 
             [b.display_name, b.bio, b.city, b.country, b.profession, b.education, b.religion, b.relationship_status, b.body_height_cm, b.languages, b.body_type, b.personality, b.relationship_preference, b.music_genres, b.smoker, b.drinking, b.partying, b.exercise, b.tattoos, b.diet, b.pets, b.children, b.hide_online_status, b.hide_age, b.incognito_mode, b.only_matches_can_message, b.myId]);
           
@@ -3745,14 +3745,14 @@ export default {
       // 29. PHASE T3: Profile Photo Actions
       if (path === "/api/profile/photos" && request.method === "POST") {
         try {
-          const { action, myId, photoId, storagePath, isPrimary } = await request.json();
+          const { action, photoId, storagePath, isPrimary } = await request.json(); const __pme = await getSessionUser(request, env, url); if (!__pme) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors }); const myId = String(__pme.id);
           if (action === 'delete') {
             await queryDatabase(`DELETE FROM profile_photos WHERE id = $1 AND user_id = $2`, [photoId, myId]);
-            await queryDatabase(`DELETE FROM photos WHERE storage_path = $1`, [storagePath]);
+            await queryDatabase(`DELETE FROM photos WHERE storage_path = $1 AND user_id = $2::uuid`, [storagePath, myId]);
           } else if (action === 'set_primary') {
             await queryDatabase(`UPDATE profile_photos SET is_primary = false WHERE user_id = $1`, [myId]);
             await queryDatabase(`UPDATE profile_photos SET is_primary = true WHERE id = $1 AND user_id = $2`, [photoId, myId]);
-          } else if (action === 'buy_slot') {
+          } else if (action === 'buy_slot_disabled') {
             // RPC replacement
             await queryDatabase(`UPDATE profiles SET photo_slots = photo_slots + 1 WHERE id = $1`, [myId]);
           } else if (action === 'claim_bonus') {
