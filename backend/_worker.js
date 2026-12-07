@@ -1355,7 +1355,7 @@ export default {
           const __me = await getSessionUser(request, env, url); if (!__me) return new Response(JSON.stringify({ success: false, error: "UNAUTHENTICATED" }), { status: 401, headers: cors }); const data = await queryDatabase(insertQuery, [body.postId, String(__me.id), body.content, body.replyToId || null]);
           return new Response(JSON.stringify({ success: true, data: data.rows[0] }), { headers: { ...cors, "Content-Type": "application/json" } });
         }
-        if (request.method === "GET") {
+        if (request.method === "GET") { return new Response(JSON.stringify({ success: false, error: "MOVED_USE_POST_COMMENTS" }), { status: 410, headers: { ...cors, "Content-Type": "application/json" } });
           const postId = url.searchParams.get("postId");
           const data = await queryDatabase(`SELECT c.id, c.content, c.created_at, c.user_id, c.reply_to_id, p.display_name, p.username FROM user_post_comments c LEFT JOIN profiles p ON p.id = c.user_id WHERE c.post_id = $1 AND c.deleted_at IS NULL ORDER BY c.created_at ASC;`, [postId]);
           return new Response(JSON.stringify({ success: true, data: data.rows }), { headers: { ...cors, "Content-Type": "application/json" } });
