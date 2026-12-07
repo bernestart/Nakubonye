@@ -1214,6 +1214,30 @@ export default {
       }
 
       // 8. COMMENTS
+      // ===== SAVED (BFF): saved posts + reels with server-side visibility, blocks and audience checks. Session identity only.
+      if (path === "/api/saved" && request.method === "GET") {
+        const J = (o, s) => new Response(JSON.stringify(o), { status: s || 200, headers: { ...cors, "Content-Type": "application/json" } });
+        const me = await getSessionUser(request, env, url);
+        if (!me) return J({ success: false, error: "UNAUTHENTICATED" }, 401);
+        try {
+          const myId = String(me.id).toLowerCase();
+          const BLK = (a) => "NOT EXISTS (SELECT 1 FROM blocks x WHERE (x.blocker_id = $1::uuid AND x.blocked_id = AUTH) OR (x.blocker_id = AUTH AND x.blocked_id = $1::uuid))".split("AUTH").join(a);
+          const MATCH = (a) => "EXISTS (SELECT 1 FROM matches m WHERE (m.user_one_id = $1::uuid AND m.user_two_id = AUTH) OR (m.user_two_id = $1::uuid AND m.user_one_id = AUTH))".split("AUTH").join(a);
+          const PHOTO = (a) => "(SELECT ph.storage_path FROM profile_photos ph WHERE ph.user_id = AUTH ORDER BY ph.is_primary DESC NULLS LAST, ph.display_order ASC NULLS LAST LIMIT 1) AS photo".split("AUTH").join(a);
+          const [pp, cp2, rr] = await Promise.all([
+            queryDatabase("SELECT p.id, p.user_id, p.content, p.image_path, p.image_paths, p.created_at, s.created_at AS saved_at, pr.display_name, pr.username, " + PHOTO("p.user_id") + " FROM post_saves s JOIN user_posts p ON p.id = s.post_id LEFT JOIN profiles pr ON pr.id = p.user_id WHERE s.user_id = $1::uuid AND s.post_type = 'personal' AND p.is_active = true AND p.deleted_at IS NULL AND (p.user_id = $1::uuid OR ((p.publish_at IS NULL OR p.publish_at <= NOW()) AND " + BLK("p.user_id") + " AND (COALESCE(p.audience, 'public') = 'public' OR (p.audience = 'matches' AND " + MATCH("p.user_id") + ")))) ORDER BY s.created_at DESC LIMIT 100", [myId]),
+            queryDatabase("SELECT p.id, p.author_id, p.community_id, p.content, p.image_path, p.created_at, s.created_at AS saved_at, pr.display_name, pr.username, " + PHOTO("p.author_id") + " FROM post_saves s JOIN community_posts p ON p.id = s.post_id JOIN communities c ON c.id = p.community_id LEFT JOIN profiles pr ON pr.id = p.author_id WHERE s.user_id = $1::uuid AND s.post_type = 'community' AND (p.author_id = $1::uuid OR ((c.privacy = 'public' OR EXISTS (SELECT 1 FROM community_memberships cm WHERE cm.community_id = p.community_id AND cm.user_id = $1::uuid)) AND " + BLK("p.author_id") + ")) ORDER BY s.created_at DESC LIMIT 100", [myId]),
+            queryDatabase("SELECT r.*, s.created_at AS saved_at FROM reel_saves s JOIN reels r ON r.id = s.reel_id LEFT JOIN user_settings us ON us.user_id = r.user_id WHERE s.user_id = $1::uuid AND r.is_active = true AND (r.user_id = $1::uuid OR (" + BLK("r.user_id") + " AND (COALESCE(r.audience, 'public') = 'public' OR (r.audience = 'matches' AND " + MATCH("r.user_id") + ")) AND (COALESCE(us.who_can_see_reels, 'everyone') = 'everyone' OR (us.who_can_see_reels = 'matches' AND " + MATCH("r.user_id") + ") OR (us.who_can_see_reels = 'following' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = r.user_id AND f.following_id = $1::uuid))))) ORDER BY s.created_at DESC LIMIT 100", [myId]),
+          ]);
+          const shape = (row, src, aid) => ({ ...row, _source: src, author_id: row[aid], author: { id: row[aid], display_name: row.display_name, username: row.username } });
+          const posts = [...pp.rows.map((r) => shape(r, "personal", "user_id")), ...cp2.rows.map((r) => shape(r, "community", "author_id"))].sort((a, b) => new Date(b.saved_at) - new Date(a.saved_at));
+          return J({ success: true, posts, reels: rr.rows });
+        } catch (e) {
+          console.error("saved failed", e.message);
+          return J({ success: false, error: "SERVER_ERROR" }, 500);
+        }
+      }
+
       // ===== POST COMMENTS (BFF): read + insert + delete for personal/community posts. Session identity, post visibility, blocks, can_comment.
       if (path === "/api/post-comments" && (request.method === "GET" || request.method === "POST")) {
         const J = (o, s) => new Response(JSON.stringify(o), { status: s || 200, headers: { ...cors, "Content-Type": "application/json" } });

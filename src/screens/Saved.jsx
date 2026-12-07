@@ -1,8 +1,8 @@
+import { API_BASE_URL } from "../lib/api"
 import { getMediaUrl } from '../lib/api';
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { ArrowLeft } from "lucide-react"
-import { supabase } from "../lib/supabase"
 import { useAuth } from "../lib/auth"
 import ProfilePostCard from "../components/ProfilePostCard"
 import { publicPhotoUrl } from "../lib/photo"
@@ -33,74 +33,12 @@ export default function Saved() {
     let cancelled = false
     ;(async () => {
       setLoading(true)
-      const [postSaves, reelSaves, listingSaves] = await Promise.all([
-        supabase.from("post_saves").select("post_id, post_type, created_at").eq("user_id", myId).order("created_at", { ascending: false }).limit(100),
-        supabase.from("reel_saves").select("reel_id, created_at").eq("user_id", myId).order("created_at", { ascending: false }).limit(100),
-        supabase.from("listing_saves").select("listing_id, created_at").eq("user_id", myId).order("created_at", { ascending: false }).limit(100),
-      ])
-
-      // Posts — split by type, fetch respective rows
-      const personalIds = (postSaves.data || []).filter((r) => r.post_type === "personal").map((r) => r.post_id)
-      const communityIds = (postSaves.data || []).filter((r) => r.post_type === "community").map((r) => r.post_id)
-      let postRows = []
-      if (personalIds.length > 0) {
-        const { data } = await supabase.from("user_posts")
-          .select("id, user_id, content, image_path, created_at")
-          .in("id", personalIds)
-          .lte("publish_at", new Date().toISOString())
-        postRows.push(...(data || []).map((r) => ({ ...r, _source: "personal", author_id: r.user_id })))
-      }
-      if (communityIds.length > 0) {
-        const { data } = await supabase.from("community_posts")
-          .select("id, author_id, content, image_path, created_at")
-          .in("id", communityIds)
-        postRows.push(...(data || []).map((r) => ({ ...r, _source: "community" })))
-      }
-
-      // Reels
-      const reelIds = (reelSaves.data || []).map((r) => r.reel_id)
-      let reelRows = []
-      if (reelIds.length > 0) {
-        const { data } = await supabase.from("reels")
-          .select("id, user_id, video_url, thumbnail_url, caption, created_at, allow_comments, clips, trim_start, trim_end, mirrored, filter_id, text_overlays, sticker_overlays, view_count, location")
-          .in("id", reelIds).eq("is_active", true)
-        reelRows = data || []
-      }
-
-      // Listings
-      const listingIds = (listingSaves.data || []).map((r) => r.listing_id)
-      let listingRows = []
-      if (listingIds.length > 0) {
-        const { data } = await supabase.from("listings")
-          .select("id, title, price, currency, image_paths, location, status, created_at")
-          .in("id", listingIds)
-        listingRows = data || []
-      }
-
-      // Fetch author names/photos for posts
-      const authorIds = [...new Set(postRows.map((p) => p.author_id).filter(Boolean))]
-      let profMap = new Map(), photoMap = new Map()
-      if (authorIds.length > 0) {
-        const [profs, ph] = await Promise.all([
-          supabase.from("profiles").select("id, display_name, username").in("id", authorIds),
-          supabase.from("profile_photos")
-            .select("user_id, storage_path, is_primary, display_order")
-            .in("user_id", authorIds)
-            .order("is_primary", { ascending: false })
-            .order("display_order", { ascending: true }),
-        ])
-        ;(profs.data || []).forEach((p) => profMap.set(p.id, p))
-        ;(ph.data || []).forEach((x) => { if (!photoMap.has(x.user_id)) photoMap.set(x.user_id, x.storage_path) })
-      }
-
+      const r = await fetch(API_BASE_URL + "/api/saved").then((x) => x.json()).catch(() => null)
       if (cancelled) return
-      setPosts(postRows.map((p) => ({
-        ...p,
-        _prof: profMap.get(p.author_id),
-        _photo: photoMap.get(p.author_id) ? publicPhotoUrl(photoMap.get(p.author_id)) : null,
-      })))
-      setReels(reelRows)
-      setListings(listingRows)
+      const ok = !!(r && r.success)
+      setPosts(ok ? (r.posts || []).map((p) => ({ ...p, _prof: p.author, _photo: p.photo ? publicPhotoUrl(p.photo) : null })) : [])
+      setReels(ok ? (r.reels || []) : [])
+      setListings([])
       setLoading(false)
     })()
     return () => { cancelled = true }
